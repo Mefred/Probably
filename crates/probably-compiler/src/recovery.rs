@@ -15,6 +15,28 @@ pub struct RecoveredStatement {
     pub spelling: String,
     pub unresolved: Vec<&'static str>,
     pub projected: bool,
+    pub calls: Vec<RecoveredCall>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredCall {
+    pub callee: Region,
+    pub receiver: Option<Region>,
+    pub arguments: Vec<RecoveredArgument>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecoveredArgument {
+    pub kind: ArgumentKind,
+    pub value: Region,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArgumentKind {
+    Positional,
+    Named(Region),
+    Spread,
+    NamedSpread,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,6 +51,7 @@ pub struct Literal {
 pub struct Recovery {
     pub statements: Vec<RecoveredStatement>,
     pub literals: Vec<Literal>,
+    /// Number of statements marked with at least one unresolved call.
     pub unresolved_calls: usize,
     pub unsupported_statements: usize,
     pub withheld_functions: usize,
@@ -123,6 +146,100 @@ fn literal_prefix(spelling: &[u8]) -> &[u8] {
         .position(|b| matches!(b, b'"' | b'\''))
         .unwrap_or(0);
     &spelling[..end]
+}
+
+// A delimiter stack keeps commas inside nested calls and collections out
+// of the enclosing argument list. Only closed calls become evidence.
+fn recover_calls(line: &Line<'_>) -> Vec<RecoveredCall> {
+    use TokenKind::*;
+    struct Delimiter {
+        close: TokenKind,
+        call: Option<RecoveredCall>,
+        next_argument: usize,
+    }
+    let tokens = line.tokens;
+    let declaration = function_name(line).is_some();
+    let mut stack: Vec<Delimiter> = Vec::new();
+    let mut calls = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if token.kind == Comma || stack.last().is_some_and(|frame| frame.close == token.kind) {
+            if let Some(frame) = stack.last_mut() {
+                if let Some(call) = &mut frame.call {
+                    if frame.next_argument < index {
+                        if let Some(argument) =
+                            recover_argument(&tokens[frame.next_argument..index])
+                        {
+                            call.arguments.push(argument);
+                        }
+                    }
+                }
+                frame.next_argument = index + 1;
+            }
+            if token.kind != Comma {
+                if let Some(call) = stack.pop().and_then(|frame| frame.call) {
+                    calls.push(call);
+                }
+            }
+            continue;
+        }
+        let close = match token.kind {
+            LParen => RParen,
+            LBracket => RBracket,
+            LBrace => RBrace,
+            RParen | RBracket | RBrace => {
+                stack.clear();
+                continue;
+            }
+            _ => continue,
+        };
+        let call = if token.kind == LParen && !(declaration && index == 2) {
+            index.checked_sub(1).and_then(|last| {
+                if !matches!(tokens[last].kind, Identifier(_)) {
+                    return None;
+                }
+                let mut first = last;
+                while first >= 2
+                    && tokens[first - 1].kind == Dot
+                    && matches!(tokens[first - 2].kind, Identifier(_))
+                {
+                    first -= 2;
+                }
+                Some(RecoveredCall {
+                    callee: region(tokens[first].span.merge(tokens[last].span)),
+                    receiver: (first < last)
+                        .then(|| region(tokens[first].span.merge(tokens[last - 2].span))),
+                    arguments: Vec::new(),
+                })
+            })
+        } else {
+            None
+        };
+        stack.push(Delimiter {
+            close,
+            call,
+            next_argument: index + 1,
+        });
+    }
+    calls.sort_by_key(|call| call.callee.bytes.start);
+    calls
+}
+
+fn recover_argument(tokens: &[Token]) -> Option<RecoveredArgument> {
+    use TokenKind::*;
+    let (kind, value) = match tokens {
+        [name, equal, value @ ..] if matches!(name.kind, Identifier(_)) && equal.kind == Eq => {
+            (ArgumentKind::Named(region(name.span)), value)
+        }
+        [first, second, value @ ..] if first.kind == Star && second.kind == Star => {
+            (ArgumentKind::NamedSpread, value)
+        }
+        [first, value @ ..] if first.kind == Star => (ArgumentKind::Spread, value),
+        _ => (ArgumentKind::Positional, tokens),
+    };
+    Some(RecoveredArgument {
+        kind,
+        value: region(value.first()?.span.merge(value.last()?.span)),
+    })
 }
 
 fn classify(line: &Line<'_>, input: &[u8], names: &[&str]) -> Vec<&'static str> {
@@ -391,6 +508,7 @@ pub(crate) fn inspect(
             spelling: String::from_utf8_lossy(&input[line.span.start..line.span.end]).into_owned(),
             unresolved,
             projected: false,
+            calls: recover_calls(line),
         });
         for token in line.tokens {
             if let TokenKind::Str(value) = &token.kind {

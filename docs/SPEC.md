@@ -325,6 +325,9 @@ declaration header with a final colon and an indented successor supports a
 block. Dedentation ends the block. The recovered statement view records the
 enclosing declaration and original spelling, including unresolved dependencies,
 member operations, named and variadic arguments, destructuring and membership.
+For balanced calls to identifiers and dotted names, the recovery view also
+identifies the callee, any simple dotted receiver, and each positional, named,
+or spread argument by source range. Nested calls retain separate argument lists.
 These classifications are syntactic. The statement view can still contain an
 expression needing semantic resolution even when it has no unresolved marker.
 
@@ -341,8 +344,8 @@ identifies original literal ranges, since decoded offsets do not generally
 correspond one-to-one to source bytes.
 
 `--emit-recovered` presents the preserved layout statements. `--explain`
-counts projected and withheld statements, unsupported statements, unresolved
-call sites, withheld functions and control headers separately. Counts indicate
+counts projected and withheld statements, unsupported statements, statements containing unresolved
+calls, withheld functions and control headers separately. Counts indicate
 projection loss, independently of the selected executable's ordinary repair
 count. The layout representation does not grant program capabilities or
 implement external operations.

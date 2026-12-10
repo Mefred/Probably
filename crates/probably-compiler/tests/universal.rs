@@ -667,3 +667,37 @@ for i in range(3):
     assert_verified(&limited);
     assert!(limited.interpretation.recovery.is_none());
 }
+
+#[test]
+fn recovered_calls_use_source_ranges_for_nested_and_named_arguments() {
+    use probably_compiler::recovery::ArgumentKind;
+
+    let input = b"def invoke(data, *flags):\n    return service.worker.run(pair(1, 2), input=data, *flags, **options)\n";
+    let output = compile(input);
+    assert_verified(&output);
+    let recovery = output.interpretation.recovery.unwrap();
+    assert!(recovery.statements[0].calls.is_empty());
+    let statement = &recovery.statements[1];
+    assert_eq!(statement.scope.as_deref(), Some("invoke"));
+    assert_eq!(statement.calls.len(), 2);
+    let outer = &statement.calls[0];
+    let spelling = |region: &probably_compiler::structure::Region| &input[region.bytes.clone()];
+    assert_eq!(spelling(&outer.callee), b"service.worker.run");
+    assert_eq!(
+        spelling(outer.receiver.as_ref().unwrap()),
+        b"service.worker"
+    );
+    assert_eq!(outer.arguments.len(), 4);
+    assert_eq!(outer.arguments[0].kind, ArgumentKind::Positional);
+    assert_eq!(spelling(&outer.arguments[0].value), b"pair(1, 2)");
+    let ArgumentKind::Named(name) = &outer.arguments[1].kind else {
+        panic!("expected a named argument");
+    };
+    assert_eq!(spelling(name), b"input");
+    assert_eq!(spelling(&outer.arguments[1].value), b"data");
+    assert_eq!(outer.arguments[2].kind, ArgumentKind::Spread);
+    assert_eq!(spelling(&outer.arguments[2].value), b"flags");
+    assert_eq!(outer.arguments[3].kind, ArgumentKind::NamedSpread);
+    assert_eq!(spelling(&outer.arguments[3].value), b"options");
+    assert_eq!(statement.calls[1].arguments.len(), 2);
+}

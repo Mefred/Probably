@@ -120,6 +120,26 @@ fn run(args: Args) -> Result<ExitCode, String> {
                     statement.spelling
                 )
                 .map_err(|e| e.to_string())?;
+                for call in &statement.calls {
+                    use probably_compiler::recovery::ArgumentKind;
+                    write!(stdout, "  call {}", format_region(&call.callee))
+                        .map_err(|e| e.to_string())?;
+                    if let Some(receiver) = &call.receiver {
+                        write!(stdout, ", receiver {}", format_region(receiver))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    for argument in &call.arguments {
+                        let role = match &argument.kind {
+                            ArgumentKind::Positional => "positional".to_owned(),
+                            ArgumentKind::Named(name) => format!("named {}", format_region(name)),
+                            ArgumentKind::Spread => "spread".to_owned(),
+                            ArgumentKind::NamedSpread => "named spread".to_owned(),
+                        };
+                        write!(stdout, ", {role} value {}", format_region(&argument.value))
+                            .map_err(|e| e.to_string())?;
+                    }
+                    writeln!(stdout).map_err(|e| e.to_string())?;
+                }
                 if !statement.unresolved.is_empty() {
                     writeln!(stdout, "  unresolved: {}", statement.unresolved.join(", "))
                         .map_err(|e| e.to_string())?;
@@ -187,6 +207,13 @@ fn report(output: &CompileOutput) {
     }
 }
 
+fn format_region(region: &probably_compiler::structure::Region) -> String {
+    format!(
+        "source {} bytes {}..{}",
+        region.source, region.bytes.start, region.bytes.end
+    )
+}
+
 fn explain(output: &CompileOutput) {
     let stats = &output.stats;
     let interpretation = &output.interpretation;
@@ -230,7 +257,10 @@ fn explain(output: &CompileOutput) {
             "  unsupported statements: {}",
             recovery.unsupported_statements
         );
-        eprintln!("  unresolved call sites: {}", recovery.unresolved_calls);
+        eprintln!(
+            "  statements with unresolved calls: {}",
+            recovery.unresolved_calls
+        );
         eprintln!("  withheld functions: {}", recovery.withheld_functions);
         eprintln!("  withheld control headers: {}", recovery.withheld_control);
         eprintln!("  recorded literals: {}", recovery.literals.len());

@@ -335,7 +335,7 @@ fn prepare_unit(
                         budget,
                     );
                     candidate.interpretation.evidence.push(format!(
-                        "withheld layout projection: {} unsupported statement(s), {} unresolved call site(s), {} function(s), {} control header(s)",
+                        "withheld layout projection: {} unsupported statement(s), {} statement(s) with unresolved calls, {} function(s), {} control header(s)",
                         recovered.report.unsupported_statements, recovered.report.unresolved_calls,
                         recovered.report.withheld_functions, recovered.report.withheld_control,
                     ));
