@@ -5,6 +5,7 @@ use crate::options::{Budget, CompileOptions};
 use crate::result::{Interpretation, InterpretationKind};
 use crate::structure::Region;
 use probably_syntax::{parse, Span, Token, TokenKind};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -16,6 +17,13 @@ pub struct RecoveredStatement {
     pub unresolved: Vec<&'static str>,
     pub projected: bool,
     pub calls: Vec<RecoveredCall>,
+    pub blocked_by: Option<WithheldDependency>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WithheldDependency {
+    pub name: String,
+    pub definition: Region,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -509,6 +517,7 @@ pub(crate) fn inspect(
             unresolved,
             projected: false,
             calls: recover_calls(line),
+            blocked_by: None,
         });
         for token in line.tokens {
             if let TokenKind::Str(value) = &token.kind {
@@ -592,22 +601,8 @@ pub(crate) fn inspect(
         selected_lines = all;
         whole
     } else if options.inference_level >= 2 {
-        let mut start = 0;
-        while start < lines.len() {
-            let end = (start + 1..lines.len())
-                .find(|&i| {
-                    lines[i].indent <= lines[start].indent
-                        && lines[i].tokens[0].kind != TokenKind::KwElse
-                })
-                .unwrap_or(lines.len());
-            if report.statements[start..end]
-                .iter()
-                .all(|s| s.unresolved.is_empty())
-            {
-                selected_lines.extend(&lines[start..end]);
-            }
-            start = end;
-        }
+        selected_lines =
+            independent_lines(&lines, &mut report.statements, budget).unwrap_or_default();
         let has_entry = selected_lines.iter().any(|line| {
             line.indent == 0
                 && (function_name(line) == Some("main") || function_name(line).is_none())
@@ -667,6 +662,138 @@ pub(crate) fn inspect(
         executable,
         structural,
     })
+}
+
+/// Follow dependencies between complete layout regions. An unsupported write
+/// invalidates uses of that name even if an earlier assignment still parses.
+fn independent_lines<'a, 'source>(
+    lines: &'a [Line<'source>],
+    statements: &mut [RecoveredStatement],
+    budget: &mut Budget,
+) -> Option<Vec<&'a Line<'source>>> {
+    use TokenKind::*;
+    let work = lines.iter().map(|line| line.tokens.len() as u64).sum();
+    if !budget.charge(work) {
+        return None;
+    }
+
+    let mut regions = Vec::new();
+    let mut start = 0;
+    while start < lines.len() {
+        let end = (start + 1..lines.len())
+            .find(|&i| lines[i].indent <= lines[start].indent && lines[i].tokens[0].kind != KwElse)
+            .unwrap_or(lines.len());
+        regions.push(start..end);
+        start = end;
+    }
+    let mut readers: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+    let mut definitions = vec![Vec::new(); regions.len()];
+    let mut withheld = vec![false; regions.len()];
+    let mut pending = VecDeque::new();
+    for (id, range) in regions.iter().enumerate() {
+        if statements[range.clone()]
+            .iter()
+            .any(|stmt| !stmt.unresolved.is_empty())
+        {
+            withheld[id] = true;
+            pending.push_back(id);
+        }
+        let function = function_name(&lines[range.start]);
+        let mut parameters = BTreeSet::new();
+        if let Some(name) = function {
+            let header = &lines[range.start];
+            definitions[id].push((name, header.span));
+            let params = &header.tokens[3..header.tokens.len() - 1];
+            for chunk in params.split(|token| token.kind == Comma) {
+                if let Some(Token {
+                    kind: Identifier(name),
+                    ..
+                }) = chunk.first()
+                {
+                    parameters.insert(name.as_str());
+                }
+            }
+        }
+        for (i, line) in lines[range.clone()].iter().enumerate() {
+            // Parameters and declarations of this function are not reads.
+            if i == 0 && function.is_some() {
+                continue;
+            }
+            let binding = match line.tokens {
+                [Token { kind: KwLet, .. }, Token { kind: KwMut, .. }, ..] => 2,
+                [Token { kind: KwLet, .. }, ..] => 1,
+                _ => 0,
+            };
+            let destructuring = line
+                .tokens
+                .iter()
+                .position(|token| token.kind == Eq)
+                .filter(|&end| {
+                    end >= 3
+                        && end % 2 == 1
+                        && line.tokens[..end].iter().enumerate().all(|(i, token)| {
+                            if i % 2 == 0 {
+                                matches!(token.kind, Identifier(_))
+                            } else {
+                                token.kind == Comma
+                            }
+                        })
+                });
+            for (position, token) in line.tokens.iter().enumerate() {
+                let Identifier(name) = &token.kind else {
+                    continue;
+                };
+                let previous = position.checked_sub(1).map(|p| &line.tokens[p].kind);
+                if previous == Some(&Dot) || parameters.contains(name.as_str()) {
+                    continue;
+                }
+                let next = line.tokens.get(position + 1).map(|token| &token.kind);
+                let assignment = position == binding
+                    && (binding > 0
+                        || matches!(
+                            next,
+                            Some(Eq | PlusEq | MinusEq | StarEq | SlashEq | PercentEq)
+                        ));
+                let pattern_binding = destructuring.is_some_and(|end| position < end);
+                if function.is_none() && (assignment || pattern_binding) {
+                    definitions[id].push((name, token.span));
+                }
+                if next == Some(&Eq) || pattern_binding || (assignment && binding > 0) {
+                    continue;
+                }
+                let uses = readers.entry(name).or_default();
+                if uses.last() != Some(&id) {
+                    uses.push(id);
+                }
+            }
+        }
+    }
+    while let Some(id) = pending.pop_front() {
+        for &(name, definition) in &definitions[id] {
+            // Every dependent region is withheld once. Dropping the reader
+            // list also bounds work for repeated assignments to one name.
+            for dependent in readers.remove(name).into_iter().flatten() {
+                if withheld[dependent] {
+                    continue;
+                }
+                withheld[dependent] = true;
+                pending.push_back(dependent);
+                statements[regions[dependent].start].blocked_by = Some(WithheldDependency {
+                    name: name.to_owned(),
+                    definition: region(definition),
+                });
+            }
+        }
+    }
+
+    Some(
+        regions
+            .into_iter()
+            .zip(withheld)
+            .filter(|(_, withheld)| !withheld)
+            .flat_map(|(range, _)| &lines[range])
+            .collect(),
+    )
 }
 
 fn verified_projection(

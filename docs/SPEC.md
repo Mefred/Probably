@@ -336,7 +336,14 @@ simple implicit declarations, and translates common Boolean and range
 conventions. It rejects unknown or destructively repaired operations through
 strict parsing, ordinary semantic lowering and IR verification. When a whole
 projection cannot pass, higher levels can select complete independent layout
-regions and recheck them together. When a record hypothesis fits literal data
+regions and recheck them together. For this partial projection, a bounded
+dependency pass propagates withheld function names and top-level assignments
+to regions that refer to them. It includes simple destructuring targets and
+excludes parameters of the current function from global reads. A withheld
+write can invalidate a read even when an earlier assignment to that name
+survives. The recovery report names the dependency and its defining range.
+Analysis is conservative across multiple writes and does not model control-flow
+reachability or arbitrary side effects. When a record hypothesis fits literal data
 in an unsupported region, the compiler can rank that hypothesis against legacy
 structural candidates or add it as a call to a verified partial projection.
 The structural call runs before the recovered entry body. Literal provenance
@@ -358,7 +365,7 @@ meters bytes scanned, projection source validated, and literal analyses.
 Directory compilation uses its existing interpretation path.
 
 Limitations include indentation mixed with explicit braces, bound or
-interpolated literal semantics, cross-statement tracking of unresolved values,
+interpolated literal semantics, precise cross-statement value tracking,
 and richer range arguments. Candidate comparison uses support and verification
 gates before existing structural scoring. It does not yet score individual
 semantic loss categories against one another. The executable IR is the

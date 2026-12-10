@@ -140,6 +140,15 @@ fn run(args: Args) -> Result<ExitCode, String> {
                     }
                     writeln!(stdout).map_err(|e| e.to_string())?;
                 }
+                if let Some(dependency) = &statement.blocked_by {
+                    writeln!(
+                        stdout,
+                        "  withheld: depends on {} defined at {}",
+                        dependency.name,
+                        format_region(&dependency.definition)
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
                 if !statement.unresolved.is_empty() {
                     writeln!(stdout, "  unresolved: {}", statement.unresolved.join(", "))
                         .map_err(|e| e.to_string())?;
@@ -263,6 +272,12 @@ fn explain(output: &CompileOutput) {
         );
         eprintln!("  withheld functions: {}", recovery.withheld_functions);
         eprintln!("  withheld control headers: {}", recovery.withheld_control);
+        let blocked = recovery
+            .statements
+            .iter()
+            .filter(|stmt| stmt.blocked_by.is_some())
+            .count();
+        eprintln!("  dependency-blocked regions: {blocked}");
         eprintln!("  recorded literals: {}", recovery.literals.len());
     }
     eprintln!("  units:       {}", output.units.len());

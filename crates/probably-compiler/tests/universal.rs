@@ -701,3 +701,53 @@ fn recovered_calls_use_source_ranges_for_nested_and_named_arguments() {
     assert_eq!(spelling(&outer.arguments[3].value), b"options");
     assert_eq!(statement.calls[1].arguments.len(), 2);
 }
+
+#[test]
+fn partial_layout_recovery_withholds_transitive_consumers_and_keeps_independent_work() {
+    let input = b"def foreign():
+    return service.fetch()
+
+def dependent():
+    return foreign()
+
+def square(value):
+    return value * value
+
+value = 10
+value = service.fetch()
+a, b = service.lookup()
+derived = value + 1
+print(derived)
+print(b)
+print(dependent())
+print(square(3))
+";
+    let output = compile(input);
+    assert_eq!(assert_runs(&output, &ExecLimits::default()), "9\n");
+    let recovery = output.interpretation.recovery.as_ref().unwrap();
+    for (statement, name) in [
+        ("def dependent():", "foreign"),
+        ("derived = value + 1", "value"),
+        ("print(derived)", "derived"),
+        ("print(b)", "b"),
+        ("print(dependent())", "dependent"),
+    ] {
+        let found = recovery
+            .statements
+            .iter()
+            .find(|s| s.spelling == statement)
+            .unwrap();
+        assert!(!found.projected);
+        let dependency = found.blocked_by.as_ref().unwrap();
+        assert_eq!(dependency.name, name);
+        assert_eq!(dependency.definition.source, 0);
+        let spelling = &input[dependency.definition.bytes.clone()];
+        assert!(spelling
+            .windows(name.len())
+            .any(|word| word == name.as_bytes()));
+    }
+    assert_eq!(
+        assert_runs(&compile(output.source.as_bytes()), &ExecLimits::default()),
+        "9\n"
+    );
+}
