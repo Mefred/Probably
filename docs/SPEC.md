@@ -113,7 +113,7 @@ Escapes:
 | `\r` | carriage return |
 | `\t` | tab |
 | `\0` | NUL |
-| `\\` | backslash |
+| `\` | backslash |
 | `\"`, `\'` | quote |
 | `\xNN` | one byte, if both hex digits are present |
 | `\u{...}` | Unicode scalar encoded as UTF-8 |
@@ -185,7 +185,7 @@ Keyword typo repair deliberately rejects identifiers shorter than three characte
 
 ### 5.2 Canonical source reconstruction
 
-`probably_syntax::pretty::pretty_program_with_files` prints canonical source from the final AST. It is used by `--emit-source` and for structural candidate diagnostics. It always emits syntactically valid canonical Probably.
+`probably_syntax::pretty::pretty_program_with_files` prints canonical source from the final AST. It is used by `--emit-source` and for structural candidate diagnostics. Legacy reconstruction can still contain expressions that require lowering-time repair. Verified layout and structural candidates are checked before selection.
 
 The pretty printer includes synthesized functions and records per-item file provenance as `// file: ...` comments when requested.
 
@@ -193,7 +193,7 @@ The pretty printer includes synthesized functions and records per-item file prov
 
 `probably_compiler::analyze::candidates(bytes)` returns deterministic candidates in priority order. It always returns at least one candidate. The pipeline calls `candidates_limited(bytes, max_structural_bytes)`: header, progression and repetition detection inspect at most the first `max_structural_bytes` bytes (1 MiB by default), while the generated program still samples the full input deterministically.
 
-Candidate types:
+Legacy candidate types:
 
 | Kind | Trigger | Program behavior |
 | --- | --- | --- |
@@ -224,14 +224,62 @@ Sampling is deterministic and evenly spaced across the whole input: `sample(byte
 
 - the input is non-empty;
 - there are no unknown bytes;
-- the program contains a function with meaningful structure, or a struct/impl;
+- the program contains an explicit function, a synthesized function with meaningful structure, or a struct/impl;
 - it is not just a speculative parse of a recognized container header with no declarations and at least one parser repair.
 
-When meaningful, the parser's interpretation wins (`Canonical` if there are no repairs, otherwise `Repaired`). Otherwise candidate selection runs.
+Canonical and recognizable repaired programs keep parser priority. In a
+single-file script whose recovery produced only integer and unit statements
+alongside inserted expressions, record hypotheses may compete with legacy
+interpretations. Source that exceeds the parser's nesting or operator-chain
+guard also enters structural interpretation. Unusually deep or long valid
+expressions can hit that guard.
 
-At inference levels 0–2, candidate selection takes the first candidate. At level 3, it executes each candidate under strict compile-time limits and prefers the candidate with the lowest successful IR step count. A successful candidate gets a score bonus and an evidence note. The budget is charged one unit per candidate.
+The single-file structural pass builds record hypotheses with source identifiers
+and half-open byte ranges. It checks delimiter-separated numeric records,
+consecutive lines with a recurring punctuation prefix, and competing
+fixed-width layouts. Each numeric column is tested for a constant, affine, or
+short periodic relationship against every observed row. Checked relationships
+become expressions, constant fields, or a branch for period two. Other columns
+use indexed arrays. A layout determines the row operation and its parameters,
+and the row count determines the loop bound.
 
-The chosen candidate source is re-parsed and then goes through the same repair, inference and lowering pipeline as canonical source.
+Several independent record groups can compose as calls from one entry point.
+Matching punctuation delimiters can also contribute a standalone, verified
+parameterless `main` body to a mixed candidate. The compiler renames that body
+and calls it before synthesized record groups. This is an experimental local
+recovery rule and currently excludes multi-function snippets and repaired
+snippets. Arbitrary prose and gaps between selected regions may go unused.
+
+| Level | Additional single-file effort |
+| --- | --- |
+| 0 | Legacy interpretations only |
+| 1 | Up to 4 KiB, one delimited group, fixed widths through 8 |
+| 2 | Up to 32 KiB, four delimited groups, fixed widths through 16, mixed regional candidate |
+| 3 | Up to 64 KiB, eight delimited groups, fixed widths through 32, competing layouts and bounded IR execution |
+
+The structural pass meters its scan window, each tested fixed width, and
+each attempted delimited parse. Delimited groups contain up to 64 records of
+up to 512 bytes each. Fixed-width hypotheses contain 4–256 complete records.
+Hypotheses are bounded to one delimited layout, the first sufficiently supported
+fixed layout, and one mixed candidate. The analysis uses ordered, local evidence.
+It does not currently fit approximate long-distance matches or distribution
+boundaries. The existing lexer and legacy fallback still contribute independent
+work proportional to input size.
+
+Candidate selection deduplicates generated source and verifies new candidates
+using the ordinary typed lowering. The static synthesis score starts at 85,
+adds one point per 64 attributed record bytes up to 32 points, and subtracts a
+bounded residual-array penalty. Preserved code adds eight points. Legacy
+candidates retain their preexisting scores. At level 3 a verified run under
+interpreter limits adds up to four points with a step-count deduction or loses
+twelve on failure. Equal scores preserve generation order. Runtime success under
+these limits measures feasibility. Scores and confidence are heuristics.
+With no new hypotheses at levels 0–2, legacy priority applies. Directory
+combination retains its existing policy.
+
+The chosen source goes through the existing repair, inference and lowering
+pipeline. Lowering skips default initialization where an entry-block write
+precedes any read of a local.
 
 ### 6.2 Confidence and evidence
 
@@ -243,11 +291,75 @@ Interpretation {
     confidence: u8,       // 0..=100
     summary: String,
     evidence: Vec<String>,
-    score: i64,           // internal ranking only
+    provenance: Vec<Evidence>,
+    score: i64,
 }
 ```
 
 Reported confidence is derived from the current run's concrete evidence and repair costs. For canonical source it is `100`; for repaired source it is `100 - 2 * total_repair_cost`, clamped to at least `30`. Structural candidates use fixed evidence-derived values documented in `analyze.rs`.
+
+Structured evidence associates a construct name and observed relationship with
+one or more source regions. The explanation distinguishes parsed snippet bodies
+from inferred record constructs and prints the competing scores. Original AST
+spans and repair logs describe canonical and repaired inputs. Structural IR
+clears spans that would otherwise point into generated source. Record-level
+ranges show the bytes consulted for a claim. They do not locate individual
+operands, delimiters, or compiler support instructions. Source IDs are scoped to
+the compilation input, with ID zero used for the single file. The structural pass
+consumes byte slices independently of discovery, which leaves support for more
+source IDs open without implementing cross-file inference.
+
+### 6.3 Layout and semantic recovery
+
+A single-file candidate can use line breaks and indentation to infer block
+boundaries when the original parse needs recovery. The lexer has an alternate
+literal interpretation for this candidate. Tokens carry byte spans that index
+their original spelling separately from decoded values. The alternate mode
+recognizes adjoining literal prefixes, triple-quoted literals and raw escape
+spelling. Unknown prefixes, interpolated forms and byte literals are retained
+as evidence. The executable projection supports ordinary and raw text with
+the existing string type.
+
+Logical statements span balanced delimiters and multiline tokens. A control or
+declaration header with a final colon and an indented successor supports a
+block. Dedentation ends the block. The recovered statement view records the
+enclosing declaration and original spelling, including unresolved dependencies,
+member operations, named and variadic arguments, destructuring and membership.
+These classifications are syntactic. The statement view can still contain an
+expression needing semantic resolution even when it has no unresolved marker.
+
+A conservative projection converts supported layout into braces, recognizes
+simple implicit declarations, and translates common Boolean and range
+conventions. It rejects unknown or destructively repaired operations through
+strict parsing, ordinary semantic lowering and IR verification. When a whole
+projection cannot pass, higher levels can select complete independent layout
+regions and recheck them together. When a record hypothesis fits literal data
+in an unsupported region, the compiler can rank that hypothesis against legacy
+structural candidates or add it as a call to a verified partial projection.
+The structural call runs before the recovered entry body. Literal provenance
+identifies original literal ranges, since decoded offsets do not generally
+correspond one-to-one to source bytes.
+
+`--emit-recovered` presents the preserved layout statements. `--explain`
+counts projected and withheld statements, unsupported statements, unresolved
+call sites, withheld functions and control headers separately. Counts indicate
+projection loss, independently of the selected executable's ordinary repair
+count. The layout representation does not grant program capabilities or
+implement external operations.
+
+At I0 the layout candidate is disabled. I1 considers whole-layout projection
+within an 8 KiB window. I2 searches an input of up to 32 KiB for partial
+projections and up to two structural literal groups. I3 raises those caps to
+64 KiB and four groups and probes competing structural candidates. The pass
+meters bytes scanned, projection source validated, and literal analyses.
+Directory compilation uses its existing interpretation path.
+
+Limitations include indentation mixed with explicit braces, bound or
+interpolated literal semantics, cross-statement tracking of unresolved values,
+and richer range arguments. Candidate comparison uses support and verification
+gates before existing structural scoring. It does not yet score individual
+semantic loss categories against one another. The executable IR is the
+authoritative account of execution.
 
 ## 7. Semantic repair and inference
 
@@ -596,7 +708,7 @@ Repair warnings are written to stderr. Inspection output goes to stdout, except 
 - No input with piped stdin reads stdin.
 - No input with a terminal stdin is a usage/environmental error with a helpful message.
 - Default mode writes `a.out`.
-- Any of `--emit-source`, `--emit-ir`, `--explain`, `--run` suppresses the default executable unless `-o` is given.
+- Any of `--emit-source`, `--emit-recovered`, `--emit-ir`, `--explain`, `--run` suppresses the default executable unless `-o` is given.
 - `--inference-budget=N` and `--output=PATH` forms are accepted in addition to separate arguments.
 - Invalid inference level, unknown option, missing option value and extra input are usage errors.
 

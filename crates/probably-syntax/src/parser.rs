@@ -18,6 +18,7 @@ pub struct ParseOutput {
     pub unknown_bytes: usize,
     pub token_count: usize,
     pub lex_repairs: usize,
+    pub limited: bool,
 }
 
 pub fn parse(bytes: &[u8]) -> ParseOutput {
@@ -32,6 +33,8 @@ pub fn parse(bytes: &[u8]) -> ParseOutput {
         pos: 0,
         repairs: lex_repairs.clone(),
         warnings: Vec::new(),
+        nesting: 0,
+        limited: false,
     };
     let program = parser.parse_program();
     ParseOutput {
@@ -39,6 +42,7 @@ pub fn parse(bytes: &[u8]) -> ParseOutput {
         repairs: parser.repairs,
         warnings: parser.warnings,
         unknown_bytes,
+        limited: parser.limited,
         token_count,
         lex_repairs: lex_repairs.len(),
     }
@@ -49,9 +53,45 @@ struct Parser {
     pos: usize,
     repairs: Vec<Repair>,
     warnings: Vec<Warning>,
+    nesting: usize,
+    limited: bool,
 }
 
 impl Parser {
+    fn reach_limit(&mut self) {
+        if !self.limited {
+            self.warnings
+                .push(Warning::new("parser nesting limit reached", self.span()));
+            self.limited = true;
+        }
+        self.pos = self.tokens.len() - 1;
+    }
+
+    fn nested<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> T,
+        fallback: impl FnOnce(Span) -> T,
+    ) -> T {
+        if self.nesting >= 32 {
+            let span = self.span();
+            self.reach_limit();
+            return fallback(span);
+        }
+        self.nesting += 1;
+        let value = parse(self);
+        self.nesting -= 1;
+        value
+    }
+
+    fn extend_chain(&mut self, links: &mut usize) -> bool {
+        *links += 1;
+        if *links > 64 {
+            self.reach_limit();
+            return false;
+        }
+        true
+    }
+
     fn kind(&self) -> &TokenKind {
         &self.tokens[self.pos].kind
     }
@@ -476,6 +516,10 @@ impl Parser {
     }
 
     fn parse_type_opt(&mut self) -> Option<TypeExpr> {
+        self.nested(Self::parse_type_opt_inner, |_| None)
+    }
+
+    fn parse_type_opt_inner(&mut self) -> Option<TypeExpr> {
         match self.kind().clone() {
             TokenKind::Identifier(name) => {
                 let span = self.span();
@@ -731,6 +775,10 @@ impl Parser {
     }
 
     fn parse_stmt(&mut self) -> Option<Stmt> {
+        self.nested(Self::parse_stmt_inner, |_| None)
+    }
+
+    fn parse_stmt_inner(&mut self) -> Option<Stmt> {
         self.eat_semicolons();
         if self.at_eof() {
             return None;
@@ -821,6 +869,19 @@ impl Parser {
     }
 
     fn parse_if(&mut self) -> IfStmt {
+        self.nested(Self::parse_if_inner, |span| IfStmt {
+            cond: Expr::Unit(span),
+            then_block: Block {
+                stmts: Vec::new(),
+                tail: None,
+                span,
+            },
+            else_branch: None,
+            span,
+        })
+    }
+
+    fn parse_if_inner(&mut self) -> IfStmt {
         let start = self.span();
         self.eat_keyword(TokenKind::KwIf);
         let cond = self.parse_expr();
@@ -948,6 +1009,10 @@ impl Parser {
     }
 
     fn parse_assignment(&mut self) -> Expr {
+        self.nested(Self::parse_assignment_inner, Expr::Unit)
+    }
+
+    fn parse_assignment_inner(&mut self) -> Expr {
         let lhs = self.parse_range();
         let op = match self.kind() {
             TokenKind::Eq => Some(AssignOp::Assign),
@@ -1010,7 +1075,11 @@ impl Parser {
 
     fn parse_or(&mut self) -> Expr {
         let mut lhs = self.parse_and();
+        let mut links = 0;
         while self.eat(&TokenKind::OrOr) {
+            if !self.extend_chain(&mut links) {
+                break;
+            }
             let rhs = self.parse_and();
             lhs = Expr::binary(BinOp::Or, lhs, rhs);
         }
@@ -1019,7 +1088,11 @@ impl Parser {
 
     fn parse_and(&mut self) -> Expr {
         let mut lhs = self.parse_comparison();
+        let mut links = 0;
         while self.eat(&TokenKind::AndAnd) {
+            if !self.extend_chain(&mut links) {
+                break;
+            }
             let rhs = self.parse_comparison();
             lhs = Expr::binary(BinOp::And, lhs, rhs);
         }
@@ -1028,6 +1101,7 @@ impl Parser {
 
     fn parse_comparison(&mut self) -> Expr {
         let mut lhs = self.parse_additive();
+        let mut links = 0;
         loop {
             let op = match self.kind() {
                 TokenKind::EqEq => BinOp::Eq,
@@ -1038,6 +1112,9 @@ impl Parser {
                 TokenKind::Ge => BinOp::Ge,
                 _ => break,
             };
+            if !self.extend_chain(&mut links) {
+                break;
+            }
             self.advance();
             let rhs = self.parse_additive();
             lhs = Expr::binary(op, lhs, rhs);
@@ -1047,12 +1124,16 @@ impl Parser {
 
     fn parse_additive(&mut self) -> Expr {
         let mut lhs = self.parse_multiplicative();
+        let mut links = 0;
         loop {
             let op = match self.kind() {
                 TokenKind::Plus => BinOp::Add,
                 TokenKind::Minus => BinOp::Sub,
                 _ => break,
             };
+            if !self.extend_chain(&mut links) {
+                break;
+            }
             self.advance();
             let rhs = self.parse_multiplicative();
             lhs = Expr::binary(op, lhs, rhs);
@@ -1062,6 +1143,7 @@ impl Parser {
 
     fn parse_multiplicative(&mut self) -> Expr {
         let mut lhs = self.parse_unary();
+        let mut links = 0;
         loop {
             let op = match self.kind() {
                 TokenKind::Star => BinOp::Mul,
@@ -1069,6 +1151,9 @@ impl Parser {
                 TokenKind::Percent => BinOp::Rem,
                 _ => break,
             };
+            if !self.extend_chain(&mut links) {
+                break;
+            }
             self.advance();
             let rhs = self.parse_unary();
             lhs = Expr::binary(op, lhs, rhs);
@@ -1077,6 +1162,10 @@ impl Parser {
     }
 
     fn parse_unary(&mut self) -> Expr {
+        self.nested(Self::parse_unary_inner, Expr::Unit)
+    }
+
+    fn parse_unary_inner(&mut self) -> Expr {
         let op = match self.kind() {
             TokenKind::Minus => Some(UnOp::Neg),
             TokenKind::Bang => Some(UnOp::Not),
@@ -1103,7 +1192,11 @@ impl Parser {
 
     fn parse_postfix(&mut self) -> Expr {
         let mut expr = self.parse_primary();
+        let mut links = 0;
         loop {
+            if !self.extend_chain(&mut links) {
+                break;
+            }
             match self.kind() {
                 TokenKind::LParen => {
                     let start = expr.span();

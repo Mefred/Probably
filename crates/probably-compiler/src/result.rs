@@ -23,6 +23,8 @@ pub enum InterpretationKind {
     RepetitionStructural,
     /// General input-derived binary fallback.
     BinaryFallback,
+    /// Program synthesized from recurring source regions.
+    Synthesized,
     /// Multiple compilation units combined.
     Directory,
 }
@@ -38,6 +40,7 @@ impl InterpretationKind {
             InterpretationKind::ProgressionStructural => "progression-structural",
             InterpretationKind::RepetitionStructural => "repetition-structural",
             InterpretationKind::BinaryFallback => "binary-fallback",
+            InterpretationKind::Synthesized => "synthesized",
             InterpretationKind::Directory => "directory",
         }
     }
@@ -54,6 +57,7 @@ impl InterpretationKind {
                 | InterpretationKind::ProgressionStructural
                 | InterpretationKind::RepetitionStructural
                 | InterpretationKind::BinaryFallback
+                | InterpretationKind::Synthesized
                 | InterpretationKind::Empty
         )
     }
@@ -66,6 +70,8 @@ pub struct Interpretation {
     pub confidence: u8,
     pub summary: String,
     pub evidence: Vec<String>,
+    pub provenance: Vec<crate::structure::Evidence>,
+    pub recovery: Option<crate::recovery::Recovery>,
     /// Internal ranking score used when comparing candidates.  Reported values
     /// are always derived from this run, never invented.
     pub score: i64,
@@ -83,6 +89,8 @@ impl Interpretation {
             confidence,
             summary: summary.into(),
             evidence: Vec::new(),
+            provenance: Vec::new(),
+            recovery: None,
             score,
         }
     }

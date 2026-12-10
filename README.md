@@ -73,7 +73,7 @@ Probably distinguishes three kinds of source code, all of which are source code:
 2. **Probably source code** is parsed with costed repairs: missing delimiters, misspelled keywords, missing operators, undefined names, wrong argument counts, missing returns, contradictory declarations, alternate conventions, and invalid bytes.
 3. **Source code of questionable origin** is interpreted structurally. Recognized container headers (PNG, GIF, JPEG, PDF, ZIP, ELF, BMP, WAV, MP3), integer progressions, repeated units, text statistics, and a general byte-sample fallback all become small canonical programs whose behaviour is derived from the actual input bytes.
 
-The compiler never executes input bytes, never treats bytes as machine code, and never invents an answer from a hash. Structural interpretations sample real input bytes and use them in arithmetic at run time.
+The compiler never executes input bytes, never treats bytes as machine code, and never invents an answer from a hash. Structural inference can turn recurring records into loops, parameters, arithmetic, and branches. When the evidence is sparse, Probably can still provide a respectable set of byte statistics.
 
 ```console
 $ probably holiday-photo.png --explain --run
@@ -137,9 +137,9 @@ You can configure how hard the compiler tries to understand you. Higher inferenc
 | Flag | Behaviour |
 | --- | --- |
 | `-I0` | Minimal delimiter and keyword recovery. No signature inference; untyped parameters and returns default to `int`/unit. |
-| `-I1` | Intraprocedural inference. Untyped parameters receive provisional `int`; returns and locals are inferred locally. |
-| `-I2` | Whole-program fixed-point inference across call sites (default). |
-| `-I3` | `-I2` plus bounded execution-based ranking of structural candidates. |
+| `-I1` | Intraprocedural inference, plus inexpensive analysis of one structural region. |
+| `-I2` | Whole-program fixed-point inference across call sites, plus composition of several regions within one file (default). |
+| `-I3` | `-I2` plus wider structural search and bounded execution-based candidate ranking. |
 
 ## Asking Probably to do things
 
@@ -152,7 +152,8 @@ probably [OPTIONS] [INPUT]
 | Option | Meaning |
 | --- | --- |
 | `-o, --output PATH` | Write the native executable to `PATH`. |
-| `--emit-source` | Print the reconstructed canonical source. |
+| `--emit-source` | Print reconstructed source for the selected interpretation. |
+| `--emit-recovered` | Show layout scopes and unresolved operations when available. |
 | `--emit-ir` | Print the stable textual IR. |
 | `--explain` | Print interpretation, evidence, units and statistics to stderr. |
 | `--run` | Interpret the verified module and print its output. |
@@ -161,7 +162,7 @@ probably [OPTIONS] [INPUT]
 | `-h, --help` | Show help. |
 | `-V, --version` | Show the version. |
 
-By default a native executable is written to `a.out`. If any inspection mode (`--emit-source`, `--emit-ir`, `--explain`, `--run`) is selected, no executable is written unless `-o` is also supplied.
+By default a native executable is written to `a.out`. If any inspection mode (`--emit-source`, `--emit-recovered`, `--emit-ir`, `--explain`, `--run`) is selected, no executable is written unless `-o` is also supplied.
 
 Exit codes:
 
@@ -191,7 +192,7 @@ module probably {
 }
 ```
 
-`--emit-source` prints the final reconstructed program, including synthesized wrapper or helper functions. It is canonical Probably and can be fed back to the compiler.
+`--emit-source` prints the selected interpretation’s reconstructed program, including synthesized functions. Verified layout projections and structural candidates produce reparsable Probably source. Legacy repairs can still defer semantic changes to lowering. `--emit-ir` displays the executable interpretation. `--emit-recovered` shows the original layout statements when unsupported operations lead the compiler to choose a different interpretation.
 
 ## How this is somehow implemented
 
@@ -279,6 +280,8 @@ Things Probably cannot do yet (despite accepting their source code):
 - No incremental compilation, package manager, debugger, or source maps.
 - The native backend links with the system C compiler; a C compiler is therefore required to produce executables.
 - The verifier, interpreter and native backend are implemented but not formally proved. They are tested and explicitly bounded.
+
+See the [single-file evaluation](benchmarks/README.md) for measured results and reconstructed examples.
 
 See [docs/LANGUAGE.md](docs/LANGUAGE.md) for the language guide, [docs/SPEC.md](docs/SPEC.md) for the technical specification, and [docs/STANDARD.md](docs/STANDARD.md) for the short normative standard.
 

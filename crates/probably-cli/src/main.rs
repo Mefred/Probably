@@ -17,7 +17,8 @@ standard input.  Directories are compiled deterministically and recursively.
 
 OPTIONS:
     -o, --output PATH        Write a native executable to PATH
-        --emit-source        Print the reconstructed canonical source
+        --emit-source        Print reconstructed source for the selected interpretation
+        --emit-recovered     Print the source-backed layout recovery
         --emit-ir            Print the strict textual IR
         --explain            Print the interpretation, evidence and statistics
         --run                Interpret the program and print its output
@@ -30,7 +31,7 @@ OPTIONS:
     -V, --version            Print the version
 
 By default a native executable is written to `a.out`.  If an inspection mode is
-selected (--emit-source, --emit-ir, --explain, --run) no executable is written
+selected (--emit-source, --emit-recovered, --emit-ir, --explain, --run) no executable is written
 unless -o is also given.
 
 Environment:
@@ -48,6 +49,7 @@ struct Args {
     input: Option<String>,
     output: Option<PathBuf>,
     emit_source: bool,
+    emit_recovered: bool,
     emit_ir: bool,
     explain: bool,
     run: bool,
@@ -95,13 +97,35 @@ fn run(args: Args) -> Result<ExitCode, String> {
     let output = compile_input(args.input.as_deref(), &options)?;
     report(&output);
 
-    let inspection = args.emit_source || args.emit_ir || args.explain || args.run;
+    let inspection =
+        args.emit_source || args.emit_recovered || args.emit_ir || args.explain || args.run;
     let wants_executable = args.output.is_some() || !inspection;
 
     let mut stdout = std::io::stdout().lock();
 
     if args.emit_source {
         write!(stdout, "{}", output.source).map_err(|e| e.to_string())?;
+    }
+    if args.emit_recovered {
+        if let Some(recovery) = &output.interpretation.recovery {
+            for statement in &recovery.statements {
+                writeln!(
+                    stdout,
+                    "[source {} bytes {}..{}; scope {}] {}{}",
+                    statement.region.source,
+                    statement.region.bytes.start,
+                    statement.region.bytes.end,
+                    statement.scope.as_deref().unwrap_or("<top-level>"),
+                    " ".repeat(statement.indent.min(128)),
+                    statement.spelling
+                )
+                .map_err(|e| e.to_string())?;
+                if !statement.unresolved.is_empty() {
+                    writeln!(stdout, "  unresolved: {}", statement.unresolved.join(", "))
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+        }
     }
     if args.emit_ir {
         write!(stdout, "{}", probably_ir::print_module(&output.module))
@@ -176,6 +200,41 @@ fn explain(output: &CompileOutput) {
             eprintln!("    - {evidence}");
         }
     }
+    for evidence in &interpretation.provenance {
+        let ranges: Vec<_> = evidence
+            .regions
+            .iter()
+            .map(|r| {
+                format!(
+                    "source {} bytes {}..{}",
+                    r.source, r.bytes.start, r.bytes.end
+                )
+            })
+            .collect();
+        eprintln!(
+            "    - {} ({:?}): {} [{}]",
+            evidence.construct,
+            evidence.origin,
+            evidence.relationship,
+            ranges.join(", ")
+        );
+    }
+    if let Some(recovery) = &interpretation.recovery {
+        eprintln!("  layout statements: {}", recovery.statements.len());
+        eprintln!("  projected statements: {}", recovery.projected_statements);
+        eprintln!(
+            "  withheld statements: {}",
+            recovery.statements.len() - recovery.projected_statements
+        );
+        eprintln!(
+            "  unsupported statements: {}",
+            recovery.unsupported_statements
+        );
+        eprintln!("  unresolved call sites: {}", recovery.unresolved_calls);
+        eprintln!("  withheld functions: {}", recovery.withheld_functions);
+        eprintln!("  withheld control headers: {}", recovery.withheld_control);
+        eprintln!("  recorded literals: {}", recovery.literals.len());
+    }
     eprintln!("  units:       {}", output.units.len());
     for unit in &output.units {
         eprintln!(
@@ -208,6 +267,7 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "-h" | "--help" => parsed.help = true,
             "-V" | "--version" => parsed.version = true,
             "--emit-source" => parsed.emit_source = true,
+            "--emit-recovered" => parsed.emit_recovered = true,
             "--emit-ir" => parsed.emit_ir = true,
             "--explain" => parsed.explain = true,
             "--run" => parsed.run = true,

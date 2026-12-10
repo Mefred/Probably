@@ -358,9 +358,22 @@ impl Lowerer {
     fn initialize_locals(&mut self, fb: &mut FuncBuilder) {
         use std::collections::BTreeSet;
         let params: BTreeSet<usize> = fb.func.params.iter().map(|p| p.index()).collect();
+        // An entry-block write before the first read dominates every later
+        // reachable use. Keep defaults for locals without that guarantee.
+        let mut first_access = vec![None; fb.func.locals.len()];
+        for instr in &fb.func.blocks[0].instrs {
+            for value in instr.values() {
+                if let Value::Local(id) = value {
+                    first_access[id.index()].get_or_insert(false);
+                }
+            }
+            if let Some(dest) = instr.dest() {
+                first_access[dest.index()].get_or_insert(true);
+            }
+        }
         let mut prologue = Vec::new();
         for (i, local) in fb.func.locals.iter().enumerate() {
-            if params.contains(&i) {
+            if params.contains(&i) || first_access[i] == Some(true) {
                 continue;
             }
             let dest = LocalId(i as u32);
@@ -895,7 +908,6 @@ impl Lowerer {
         match &kind {
             IterKind::Range { start, .. } => {
                 self.store_value(fb, var_local, start.clone());
-                self.emit_const(fb, index_local, Const::Int(0));
             }
             IterKind::Array { array, .. } => {
                 self.emit_const(fb, index_local, Const::Int(0));

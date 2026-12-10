@@ -8,9 +8,11 @@ pub mod expr;
 pub mod lower;
 pub mod options;
 pub mod pipeline;
+pub mod recovery;
 pub mod repair;
 pub mod result;
 pub mod sig;
+pub mod structure;
 
 pub use options::{Budget, CompileOptions};
 pub use pipeline::{compile_bytes, compile_path, compile_sources};

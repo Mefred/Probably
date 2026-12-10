@@ -156,6 +156,11 @@ pub struct Token {
 }
 
 impl Token {
+    /// Returns the token's original spelling in its source buffer.
+    pub fn raw<'a>(&self, source: &'a [u8]) -> Option<&'a [u8]> {
+        source.get(self.span.start..self.span.end)
+    }
+
     pub fn new(kind: TokenKind, span: Span) -> Self {
         Self { kind, span }
     }

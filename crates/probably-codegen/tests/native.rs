@@ -189,3 +189,25 @@ fn runaway_recursion_fails_cleanly() {
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(stderr.contains("call depth limit"), "{stderr}");
 }
+
+#[test]
+fn inferred_record_operations_match() {
+    same(
+        "record-branch",
+        &[
+            255, 141, 1, 4, 255, 141, 2, 6, 255, 141, 3, 4, 255, 141, 4, 6,
+        ],
+    );
+    same(
+        "record-columns",
+        b"- alpha\n- beta\n- gamma\n\n1,10\n2,20\n3,30\n4,40\n",
+    );
+}
+
+#[test]
+fn recovered_layout_matches() {
+    same(
+        "layout",
+        b"def square(x):\n    return x * x\nfor i in range(4):\n    print(square(i))\n",
+    );
+}

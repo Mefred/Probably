@@ -417,3 +417,253 @@ fn runaway_recursion_is_bounded_at_runtime() {
         Some(probably_ir::RuntimeError::CallDepthLimit)
     );
 }
+
+const AFFINE_RECORDS: &[u8] = b"1,10\n2,20\n3,30\n4,40\n";
+const BINARY_RECORDS: &[u8] = &[
+    255, 141, 1, 4, 255, 141, 2, 6, 255, 141, 3, 4, 255, 141, 4, 6,
+];
+
+#[test]
+fn structural_synthesis_recovers_distinct_operations() {
+    let numeric = compile(AFFINE_RECORDS);
+    let binary = compile(BINARY_RECORDS);
+    assert_eq!(numeric.interpretation.kind, InterpretationKind::Synthesized);
+    assert_eq!(binary.interpretation.kind, InterpretationKind::Synthesized);
+    assert!(numeric.source.contains("10 + index * (10)"));
+    assert!(binary.source.contains("if field_3 == 0"));
+    assert_eq!(
+        assert_runs(&numeric, &ExecLimits::default()),
+        "1\n10\n2\n20\n3\n30\n4\n40\n"
+    );
+    assert_eq!(
+        assert_runs(&binary, &ExecLimits::default()),
+        "255\n141\n1\n4\n255\n141\n2\n6\n255\n141\n3\n4\n255\n141\n4\n6\n"
+    );
+    assert_ne!(instruction_shape(&numeric), instruction_shape(&binary));
+    let competing = compile_level(BINARY_RECORDS, 3);
+    assert_verified(&competing);
+    assert!(competing.stats.interpreted_candidates >= 2);
+    assert_eq!(
+        competing.interpretation.evidence,
+        compile_level(BINARY_RECORDS, 3).interpretation.evidence
+    );
+}
+
+fn instruction_shape(output: &CompileOutput) -> Vec<Vec<String>> {
+    output
+        .module
+        .functions
+        .iter()
+        .map(|function| {
+            function
+                .blocks
+                .iter()
+                .map(|block| {
+                    let mut shape = format!("{:?}", std::mem::discriminant(&block.term));
+                    for instr in &block.instrs {
+                        shape.push_str(&format!("{:?}", std::mem::discriminant(instr)));
+                    }
+                    shape
+                })
+                .collect()
+        })
+        .collect()
+}
+
+#[test]
+fn regional_locality_tracks_edits_without_changing_other_operations() {
+    let original = "- zero\n- one\n- two\n\n~ context ~\n\n1,10\n2,20\n3,30\n4,40\n\n```\nfn main() { print(900) }\n```\n";
+    let first = compile(original.as_bytes());
+    let shape = instruction_shape(&first);
+    assert!(first.source.contains("embedded_0"));
+    for changed in [
+        original.replace("zero", "hero"),
+        original.replace("zero", "zeros"),
+        original.replace("zero", "zer"),
+        original.replace("context", "contexts"),
+    ] {
+        let second = compile(changed.as_bytes());
+        assert_verified(&second);
+        assert_eq!(shape, instruction_shape(&second));
+        let evidence = |out: &CompileOutput| {
+            out.interpretation
+                .provenance
+                .iter()
+                .find(|e| e.construct == "row_1.field_1")
+                .unwrap()
+                .clone()
+        };
+        let a = evidence(&first);
+        let b = evidence(&second);
+        assert_eq!(a.relationship, b.relationship);
+        for (left, right) in a.regions.iter().zip(b.regions.iter()) {
+            assert_eq!(left.source, right.source);
+            assert_eq!(&original[left.bytes.clone()], &changed[right.bytes.clone()]);
+        }
+    }
+    let changed = compile(original.replace("3,30", "3,31").as_bytes());
+    assert_ne!(shape, instruction_shape(&changed));
+    assert_eq!(
+        first.interpretation.provenance[..2],
+        changed.interpretation.provenance[..2]
+    );
+}
+
+#[test]
+fn structural_budget_and_region_caps_are_enforced() {
+    let bytes: String = (0..7000)
+        .map(|i| format!("- alpha{i}\n- beta\n- gamma\n\n"))
+        .collect();
+    let minimal = compile_bytes(
+        "records",
+        bytes.as_bytes(),
+        &CompileOptions {
+            inference_budget: 0,
+            ..CompileOptions::default()
+        },
+    );
+    assert_verified(&minimal);
+    assert_ne!(minimal.interpretation.kind, InterpretationKind::Synthesized);
+    for (level, functions) in [(1, 3), (2, 9), (3, 17)] {
+        let output = compile_level(bytes.as_bytes(), level);
+        assert_verified(&output);
+        assert_eq!(output.stats.functions, functions);
+        assert!(output.stats.budget_spent <= output.stats.budget_total);
+    }
+}
+
+#[test]
+fn parser_limits_recover_from_adversarial_nesting() {
+    for data in [
+        b"(".repeat(10000),
+        b"{".repeat(10000),
+        b"a = ".repeat(10000),
+    ] {
+        let output = compile(&data);
+        assert_verified(&output);
+        assert!(output
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("parser nesting limit")));
+    }
+}
+
+#[test]
+fn layout_recovers_nested_scopes_literals_and_executable_round_trip() {
+    let input = br#"def square(x):
+    return x * x
+
+for i in range(4):
+    if i > 0:
+        print(square(i))
+print(r"\s+\n")
+print("""alpha
+beta""")
+"#;
+    for level in 1..=3 {
+        let output = compile_level(input, level);
+        assert_eq!(output.interpretation.kind, InterpretationKind::Repaired);
+        let recovery = output.interpretation.recovery.as_ref().unwrap();
+        assert_eq!(recovery.projected_statements, 7);
+        assert!(recovery.literals.iter().any(|literal| literal.multiline));
+        assert_eq!(
+            assert_runs(&output, &ExecLimits::default()),
+            "1\n4\n9\n\\s+\\n\nalpha\nbeta\n"
+        );
+        let replay = compile_level(output.source.as_bytes(), level);
+        assert_eq!(
+            assert_runs(&output, &ExecLimits::default()),
+            assert_runs(&replay, &ExecLimits::default())
+        );
+    }
+}
+
+#[test]
+fn benchmark_script_preserves_scopes_and_competes_with_literal_records() {
+    let input = include_bytes!("../../../benchmarks/single_file.py");
+    let output = compile(input);
+    let recovered = output.interpretation.recovery.as_ref().unwrap();
+    for (function, statement) in [
+        ("normalize", "ir = re.sub"),
+        ("run", "return subprocess.run"),
+        ("measure", "durations = []"),
+    ] {
+        assert!(recovered
+            .statements
+            .iter()
+            .any(|s| s.scope.as_deref() == Some(function)
+                && s.indent >= 4
+                && s.spelling.starts_with(statement)));
+    }
+    assert!(recovered
+        .literals
+        .iter()
+        .any(|l| l.prefix == "r" && l.spelling.contains(r"\s")));
+    assert!(recovered
+        .statements
+        .iter()
+        .any(|s| s.unresolved.contains(&"variadic argument") && s.spelling.contains("*flags")));
+    assert!(recovered
+        .statements
+        .iter()
+        .any(|s| s.unresolved.contains(&"named argument") && s.spelling.contains("input=data")));
+    assert!(recovered.unresolved_calls > 0);
+    assert!(recovered.withheld_functions >= 3);
+    assert_eq!(output.interpretation.kind, InterpretationKind::Synthesized);
+    assert!(output.source.contains("10 + index * (10)"));
+    assert!(output.source.contains("if field_3 == 0"));
+    assert!(assert_runs(&output, &ExecLimits::default()).starts_with("1\n10\n2\n20\n"));
+    assert_eq!(
+        output.interpretation.recovery,
+        compile(input).interpretation.recovery
+    );
+    assert_eq!(
+        assert_runs(&output, &ExecLimits::default()),
+        assert_runs(&compile(output.source.as_bytes()), &ExecLimits::default())
+    );
+}
+
+#[test]
+fn unresolved_layout_regions_can_compose_with_verified_code() {
+    let input = br#"def compute(x):
+    return x * x
+
+def foreign(*items):
+    result = service.run(items, capture=True)
+    a, b = result
+    if b in a:
+        return custom"\s"
+
+points = b"1,10\n2,20\n3,30\n4,40\n"
+for i in range(3):
+    print(compute(i))
+"#;
+    let output = compile(input);
+    let recovery = output.interpretation.recovery.as_ref().unwrap();
+    assert_eq!(recovery.withheld_functions, 1);
+    assert_eq!(recovery.withheld_control, 1);
+    assert!(recovery
+        .statements
+        .iter()
+        .any(|s| s.unresolved.contains(&"membership") && !s.projected));
+    assert!(recovery
+        .literals
+        .iter()
+        .any(|l| l.prefix == "custom" && l.spelling.contains(r"\s")));
+    assert!(output.source.contains("recovered_records()"));
+    assert!(output.source.contains("compute(i)"));
+    assert_eq!(
+        assert_runs(&output, &ExecLimits::default()),
+        "1\n10\n2\n20\n3\n30\n4\n40\n0\n1\n4\n"
+    );
+    let limited = compile_bytes(
+        "budget",
+        input,
+        &CompileOptions {
+            inference_budget: 0,
+            ..CompileOptions::default()
+        },
+    );
+    assert_verified(&limited);
+    assert!(limited.interpretation.recovery.is_none());
+}

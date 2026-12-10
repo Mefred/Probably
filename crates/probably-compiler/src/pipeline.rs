@@ -59,7 +59,16 @@ pub fn compile_path(
             )));
         }
         let files: Vec<SourceFile> = discovered.into_iter().map(|d| d.file).collect();
-        let mut output = compile_sources(files, &options)?;
+        let mut output = if let [file] = files.as_slice() {
+            compile_single(
+                file,
+                &options,
+                &mut Budget::new(options.inference_budget),
+                false,
+            )?
+        } else {
+            compile_sources(files, &options)?
+        };
         output.warnings.extend(warnings);
         output.stats.warnings = output.warnings.len();
         Ok(output)
@@ -81,7 +90,7 @@ pub fn compile_sources(
     let options = options.clone().validated();
     let mut budget = Budget::new(options.inference_budget);
     if files.len() == 1 {
-        compile_single(&files[0], &options, &mut budget)
+        compile_single(&files[0], &options, &mut budget, true)
     } else {
         compile_combined(&files, &options, &mut budget)
     }
@@ -91,8 +100,15 @@ fn compile_single(
     file: &SourceFile,
     options: &CompileOptions,
     budget: &mut Budget,
+    single_inference: bool,
 ) -> Result<CompileOutput, CompileError> {
-    let mut prepared = prepare_unit(&file.display_name, &file.bytes, options, budget);
+    let mut prepared = prepare_unit(
+        &file.display_name,
+        &file.bytes,
+        options,
+        budget,
+        single_inference,
+    );
     let mut repairs = std::mem::take(&mut prepared.repairs);
     let mut warnings = std::mem::take(&mut prepared.warnings);
     let mut lower = lower_program(
@@ -101,6 +117,32 @@ fn compile_single(
         budget,
         Some(file.display_name.clone()),
     );
+    if prepared.kind == InterpretationKind::Synthesized {
+        for function in &mut lower.module.functions {
+            function.synthesized = !prepared.interpretation.provenance.iter().any(|e| {
+                e.origin == crate::structure::Origin::Parsed && e.construct == function.name
+            });
+        }
+        lower.synthesized_functions = lower
+            .module
+            .functions
+            .iter()
+            .filter(|f| f.synthesized)
+            .count();
+    }
+    if single_inference
+        && (prepared.kind.is_structural() || prepared.interpretation.recovery.is_some())
+    {
+        for function in &mut lower.module.functions {
+            if let Some(origin) = &mut function.provenance {
+                origin.span = None;
+                origin.note = Some(prepared.kind.label().into());
+            }
+            for local in &mut function.locals {
+                local.span = None;
+            }
+        }
+    }
     repairs.extend(std::mem::take(&mut lower.repairs));
     warnings.extend(std::mem::take(&mut lower.warnings));
     let source = pretty_program_with_files(&prepared.program, true);
@@ -144,6 +186,7 @@ fn compile_combined(
             &file.bytes,
             options,
             budget,
+            false,
         ));
     }
     let mut program = Program::new(Vec::new(), probably_syntax::Span::empty(0));
@@ -276,9 +319,62 @@ fn prepare_unit(
     bytes: &[u8],
     options: &CompileOptions,
     budget: &mut Budget,
+    single: bool,
 ) -> PreparedUnit {
     let parsed = parse(bytes);
-    let candidates = analyze::candidates_limited(bytes, options.max_structural_bytes);
+    if single && (parsed.limited || parsed.unknown_bytes > 0 || !parsed.repairs.is_empty()) {
+        if let Some(recovered) = crate::recovery::inspect(bytes, options, budget) {
+            let (mut selected, probes) = match recovered.executable {
+                Some(candidate) => (candidate, 0),
+                None => {
+                    let legacy = analyze::candidates_limited(bytes, options.max_structural_bytes);
+                    let (mut candidate, probes) = rank_single(
+                        legacy,
+                        recovered.structural.into_iter().collect(),
+                        options,
+                        budget,
+                    );
+                    candidate.interpretation.evidence.push(format!(
+                        "withheld layout projection: {} unsupported statement(s), {} unresolved call site(s), {} function(s), {} control header(s)",
+                        recovered.report.unsupported_statements, recovered.report.unresolved_calls,
+                        recovered.report.withheld_functions, recovered.report.withheld_control,
+                    ));
+                    (candidate, probes)
+                }
+            };
+            selected.interpretation.recovery = Some(recovered.report);
+            let mut selected_parse = parse(selected.source.as_bytes());
+            for item in &mut selected_parse.program.items {
+                set_item_file(item, name);
+            }
+            repair_program(
+                &mut selected_parse.program,
+                options.inference_level,
+                budget,
+                &mut selected_parse.repairs,
+            );
+            return PreparedUnit {
+                name: name.to_string(),
+                bytes: bytes.len(),
+                program: selected_parse.program,
+                kind: selected.kind,
+                interpretation: selected.interpretation,
+                repairs: selected_parse.repairs,
+                warnings: selected_parse.warnings,
+                probes,
+            };
+        }
+    }
+    let candidates = if single
+        && !parsed.limited
+        && parsed.unknown_bytes == 0
+        && parsed.repairs.is_empty()
+        && program_meaningful(&parsed.program)
+    {
+        Vec::new()
+    } else {
+        analyze::candidates_limited(bytes, options.max_structural_bytes)
+    };
     // A recognised container header is stronger evidence than a speculative
     // reading of the same bytes as a script full of identifier expressions.
     // Canonical declarations always win, so real source is never displaced.
@@ -315,62 +411,96 @@ fn prepare_unit(
             .iter()
             .any(|r| r.kind == RepairKind::SynthesizeEntryPoint);
     let meaningful = !bytes.is_empty()
+        && !parsed.limited
         && parsed.unknown_bytes == 0
         && program_meaningful(&parsed.program)
         && !speculative_script
         && !(header_like && !has_declarations && !parsed.repairs.is_empty());
-    let mut probes = 0usize;
-    let (mut program, mut repairs, warnings, kind, interpretation) = if meaningful {
-        let cost: u32 = parsed.repairs.iter().map(|r| r.cost).sum();
-        let kind = if parsed.repairs.is_empty() {
-            InterpretationKind::Canonical
-        } else {
-            InterpretationKind::Repaired
-        };
-        let confidence = 100u8.saturating_sub((cost * 2).min(70) as u8);
-        let functions = parsed.program.functions().count();
-        let interpretation = Interpretation::new(
-            kind,
-            confidence.max(30),
-            if kind.is_canonical() {
-                format!("canonical source with {functions} function(s)")
-            } else {
-                format!(
-                    "source accepted with {} repair(s) totalling cost {cost}",
-                    parsed.repairs.len()
-                )
-            },
-            if kind.is_canonical() {
-                100
-            } else {
-                90 - i64::from(cost.min(50))
-            },
-        )
-        .with_evidence(vec![
-            format!("{} tokens", parsed.token_count),
-            format!("{} function(s)", functions),
-            format!("{} parser repair(s)", parsed.repairs.len()),
-            format!("{} unknown byte(s)", parsed.unknown_bytes),
-        ]);
-        (
-            parsed.program,
-            parsed.repairs,
-            parsed.warnings,
-            kind,
-            interpretation,
-        )
+    let literal_recovery = single
+        && !has_declarations
+        && parsed
+            .repairs
+            .iter()
+            .any(|r| r.kind == RepairKind::InsertExpression)
+        && parsed.program.functions().all(|f| {
+            f.body.tail.is_none()
+                && f.body.stmts.iter().all(|stmt| {
+                    use probably_syntax::{Expr, Stmt};
+                    matches!(
+                        stmt,
+                        Stmt::Expr {
+                            expr: Expr::Int(..) | Expr::Unit(..),
+                            ..
+                        }
+                    )
+                })
+        });
+    let synthesized = if single && (!meaningful || literal_recovery) {
+        crate::structure::candidates(bytes, options, budget)
     } else {
-        let (chosen, used) = choose_candidate(&candidates, options, budget);
-        probes += used;
-        let reparsed = parse(chosen.source.as_bytes());
-        (
-            reparsed.program,
-            reparsed.repairs,
-            reparsed.warnings,
-            chosen.kind,
-            chosen.interpretation,
-        )
+        Vec::new()
     };
+    let mut probes = 0usize;
+    let (mut program, mut repairs, warnings, kind, interpretation) =
+        if meaningful && (!literal_recovery || synthesized.is_empty()) {
+            let cost: u32 = parsed.repairs.iter().map(|r| r.cost).sum();
+            let kind = if parsed.repairs.is_empty() {
+                InterpretationKind::Canonical
+            } else {
+                InterpretationKind::Repaired
+            };
+            let confidence = 100u8.saturating_sub((cost * 2).min(70) as u8);
+            let functions = parsed.program.functions().count();
+            let interpretation = Interpretation::new(
+                kind,
+                confidence.max(30),
+                if kind.is_canonical() {
+                    format!("canonical source with {functions} function(s)")
+                } else {
+                    format!(
+                        "source accepted with {} repair(s) totalling cost {cost}",
+                        parsed.repairs.len()
+                    )
+                },
+                if kind.is_canonical() {
+                    100
+                } else {
+                    90 - i64::from(cost.min(50))
+                },
+            )
+            .with_evidence(vec![
+                format!("{} tokens", parsed.token_count),
+                format!("{} function(s)", functions),
+                format!("{} parser repair(s)", parsed.repairs.len()),
+                format!("{} unknown byte(s)", parsed.unknown_bytes),
+            ]);
+            (
+                parsed.program,
+                parsed.repairs,
+                parsed.warnings,
+                kind,
+                interpretation,
+            )
+        } else {
+            let (chosen, used) = if single {
+                rank_single(candidates, synthesized, options, budget)
+            } else {
+                choose_candidate(&candidates, options, budget)
+            };
+            probes += used;
+            let reparsed = parse(chosen.source.as_bytes());
+            (
+                reparsed.program,
+                reparsed.repairs,
+                if parsed.limited {
+                    parsed.warnings
+                } else {
+                    reparsed.warnings
+                },
+                chosen.kind,
+                chosen.interpretation,
+            )
+        };
     for item in &mut program.items {
         set_item_file(item, name);
     }
@@ -428,6 +558,86 @@ fn build_stats(
     }
 }
 
+fn rank_single(
+    legacy: Vec<Candidate>,
+    synthesized: Vec<Candidate>,
+    options: &CompileOptions,
+    budget: &mut Budget,
+) -> (Candidate, usize) {
+    // Preserve the legacy priority when no newer hypothesis is available.
+    if synthesized.is_empty() && options.inference_level < 3 {
+        return (legacy[0].clone(), 0);
+    }
+    let mut ranked: Vec<(Candidate, i64)> = Vec::new();
+    let mut report = Vec::new();
+    let mut probes = 0;
+    let limits = ExecLimits {
+        max_steps: options.exec_limits.max_steps.min(50_000),
+        max_output_bytes: options.exec_limits.max_output_bytes.min(16 * 1024),
+        max_call_depth: options.exec_limits.max_call_depth.min(64),
+        max_array_len: options.exec_limits.max_array_len.min(64 * 1024),
+    };
+    for candidate in synthesized.into_iter().chain(legacy) {
+        if ranked
+            .iter()
+            .any(|(other, _)| other.source == candidate.source)
+        {
+            continue;
+        }
+        let mut score = candidate.interpretation.score;
+        if candidate.kind == InterpretationKind::Synthesized || options.inference_level == 3 {
+            if budget.charge(1) {
+                let mut parsed = parse(candidate.source.as_bytes());
+                let lowered = lower_program(
+                    &mut parsed.program,
+                    options.inference_level,
+                    &mut Budget::new(0),
+                    None,
+                );
+                if parsed.limited
+                    || parsed.unknown_bytes != 0
+                    || !parsed.repairs.is_empty()
+                    || !lowered.repairs.is_empty()
+                    || probably_ir::verify(&lowered.module).is_err()
+                {
+                    report.push(format!(
+                        "{} rejected during validation",
+                        candidate.interpretation.summary
+                    ));
+                    if candidate.kind == InterpretationKind::Synthesized {
+                        continue;
+                    }
+                } else if options.inference_level == 3 {
+                    probes += 1;
+                    let run = probably_ir::run(&lowered.module, &limits);
+                    score += if run.succeeded() {
+                        4 - (run.steps / 4096).min(4) as i64
+                    } else {
+                        -12
+                    };
+                }
+            } else if candidate.kind == InterpretationKind::Synthesized {
+                continue;
+            }
+        }
+        report.push(format!(
+            "candidate score {score} (static {}): {}",
+            candidate.interpretation.score, candidate.interpretation.summary
+        ));
+        ranked.push((candidate, score));
+    }
+    // Stable sort leaves generation order as the final tie-break.
+    ranked.sort_by_key(|(_, score)| std::cmp::Reverse(*score));
+    let (mut chosen, score) = ranked.into_iter().next().unwrap_or_else(|| {
+        let fallback = analyze::candidates(b"").remove(0);
+        let score = fallback.interpretation.score;
+        (fallback, score)
+    });
+    chosen.interpretation.score = score;
+    chosen.interpretation.evidence.extend(report);
+    (chosen, probes)
+}
+
 fn choose_candidate(
     candidates: &[Candidate],
     options: &CompileOptions,
@@ -474,7 +684,7 @@ fn choose_candidate(
 
 fn probe_candidate(source: &str, limits: &ExecLimits) -> Option<u64> {
     let mut parsed = parse(source.as_bytes());
-    if parsed.unknown_bytes != 0 {
+    if parsed.limited || parsed.unknown_bytes != 0 {
         return None;
     }
     let mut probe_budget = Budget::new(2_000);
@@ -540,7 +750,7 @@ fn program_meaningful(program: &Program) -> bool {
     for item in &program.items {
         match item {
             Item::Function(f) => {
-                if function_meaningful(f) {
+                if !f.synthesized || function_meaningful(f) {
                     return true;
                 }
             }
@@ -578,6 +788,26 @@ mod tests {
 
     fn compile(src: &[u8]) -> CompileOutput {
         compile_bytes("test.pb", src, &CompileOptions::default())
+    }
+
+    #[test]
+    fn equal_candidate_scores_keep_generation_order_and_drop_duplicates() {
+        let candidate = |value| Candidate {
+            source: format!("fn main() {{ print({value}) }}"),
+            kind: InterpretationKind::Synthesized,
+            interpretation: Interpretation::new(InterpretationKind::Synthesized, 75, "test", 85),
+        };
+        let (chosen, probes) = rank_single(
+            analyze::candidates(b"plain words"),
+            vec![candidate(1), candidate(1), candidate(2)],
+            &CompileOptions {
+                inference_level: 3,
+                ..CompileOptions::default()
+            },
+            &mut Budget::new(100),
+        );
+        assert_eq!(chosen.source, candidate(1).source);
+        assert_eq!(probes, 4);
     }
 
     #[test]

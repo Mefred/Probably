@@ -16,11 +16,17 @@ pub struct LexOutput {
 }
 
 pub fn lex(bytes: &[u8]) -> LexOutput {
-    Lexer::new(bytes).run()
+    Lexer::new(bytes, false).run()
+}
+
+/// Lex alternative literal conventions while retaining the original token spans.
+pub fn lex_layout(bytes: &[u8]) -> LexOutput {
+    Lexer::new(bytes, true).run()
 }
 
 struct Lexer<'a> {
     bytes: &'a [u8],
+    layout: bool,
     pos: usize,
     tokens: Vec<Token>,
     repairs: Vec<Repair>,
@@ -28,9 +34,10 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
+    fn new(bytes: &'a [u8], layout: bool) -> Self {
         Self {
             bytes,
+            layout,
             pos: 0,
             tokens: Vec::new(),
             repairs: Vec::new(),
@@ -58,7 +65,8 @@ impl<'a> Lexer<'a> {
                 // restricted to `#` followed by whitespace, a shebang, or
                 // end-of-line so arbitrary binary hashes remain visible as
                 // unknown bytes when they are not in comment position.
-                b'#' if self.pos == 0
+                b'#' if self.layout
+                    || self.pos == 0
                     || self.peek(1).is_none()
                     || self
                         .peek(1)
@@ -76,7 +84,7 @@ impl<'a> Lexer<'a> {
             } else if b.is_ascii_digit() {
                 self.lex_number();
             } else if b == b'"' || b == b'\'' {
-                self.lex_string(b);
+                self.lex_string(b, start, false);
             } else if self.lex_operator() {
                 // consumed by lex_operator
             } else {
@@ -145,6 +153,13 @@ impl<'a> Lexer<'a> {
             } else {
                 break;
             }
+        }
+        if self.layout && self.peek(0).is_some_and(|b| matches!(b, b'"' | b'\'')) {
+            let raw = self.bytes[start..self.pos]
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case(&b'r'));
+            self.lex_string(self.bytes[self.pos], start, raw);
+            return;
         }
         let text = String::from_utf8_lossy(&self.bytes[start..self.pos]).into_owned();
         let kind = match text.as_str() {
@@ -291,18 +306,20 @@ impl<'a> Lexer<'a> {
         }
     }
 
-    fn lex_string(&mut self, quote: u8) {
-        let start = self.pos;
-        self.pos += 1;
+    fn lex_string(&mut self, quote: u8, start: usize, raw: bool) {
+        let delimiter = [quote; 3];
+        let triple = self.layout && self.bytes[self.pos..].starts_with(&delimiter);
+        let width = if triple { 3 } else { 1 };
+        self.pos += width;
         let mut out = Vec::new();
         let mut terminated = false;
         while let Some(b) = self.peek(0) {
-            if b == quote {
-                self.pos += 1;
+            if self.bytes[self.pos..].starts_with(&delimiter[..width]) {
+                self.pos += width;
                 terminated = true;
                 break;
             }
-            if b == b'\n' && quote == b'"' {
+            if b == b'\n' && quote == b'"' && !triple {
                 break;
             }
             if b == b'\\' {
@@ -312,6 +329,10 @@ impl<'a> Lexer<'a> {
                     None => break,
                 };
                 self.pos += 1;
+                if raw {
+                    out.extend_from_slice(&[b'\\', esc]);
+                    continue;
+                }
                 match esc {
                     b'n' => out.push(b'\n'),
                     b'r' => out.push(b'\r'),
@@ -367,6 +388,9 @@ impl<'a> Lexer<'a> {
                         }
                     }
                     other => {
+                        if self.layout {
+                            out.push(b'\\');
+                        }
                         out.push(other);
                         self.repairs.push(Repair::new(
                             RepairKind::ReplaceToken,
