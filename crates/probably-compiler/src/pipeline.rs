@@ -323,25 +323,47 @@ fn prepare_unit(
 ) -> PreparedUnit {
     let parsed = parse(bytes);
     if single && (parsed.limited || parsed.unknown_bytes > 0 || !parsed.repairs.is_empty()) {
-        if let Some(recovered) = crate::recovery::inspect(bytes, options, budget) {
-            let (mut selected, probes) = match recovered.executable {
-                Some(candidate) => (candidate, 0),
-                None => {
-                    let legacy = analyze::candidates_limited(bytes, options.max_structural_bytes);
-                    let (mut candidate, probes) = rank_single(
-                        legacy,
-                        recovered.structural.into_iter().collect(),
-                        options,
-                        budget,
-                    );
-                    candidate.interpretation.evidence.push(format!(
-                        "withheld layout projection: {} unsupported statement(s), {} statement(s) with unresolved calls, {} function(s), {} control header(s)",
-                        recovered.report.unsupported_statements, recovered.report.unresolved_calls,
-                        recovered.report.withheld_functions, recovered.report.withheld_control,
-                    ));
-                    (candidate, probes)
-                }
+        if let Some(mut recovered) = crate::recovery::inspect(bytes, options, budget) {
+            let needs_ranking = recovered.executable.is_none()
+                || recovered.structural.is_some()
+                || recovered.report.projected_statements < recovered.report.statements.len()
+                || recovered
+                    .report
+                    .statements
+                    .iter()
+                    .any(|s| s.decision.is_some());
+            let (mut selected, probes) = if needs_ranking {
+                let legacy = analyze::candidates_limited(bytes, options.max_structural_bytes);
+                let alternatives = recovered
+                    .executable
+                    .take()
+                    .into_iter()
+                    .chain(recovered.structural.take())
+                    .collect();
+                rank_single(legacy, alternatives, options, budget)
+            } else {
+                (
+                    recovered
+                        .executable
+                        .take()
+                        .expect("a completed layout projection"),
+                    0,
+                )
             };
+            if selected.kind != InterpretationKind::Repaired {
+                recovered.report.projected_statements = 0;
+                recovered.report.withheld_functions = recovered.total_functions;
+                recovered.report.withheld_control = recovered.total_control;
+                for statement in &mut recovered.report.statements {
+                    statement.projected = false;
+                    statement.decision = None;
+                }
+                selected.interpretation.evidence.push(format!(
+                    "withheld layout projection: {} unsupported statement(s), {} statement(s) with unresolved calls, {} function(s), {} control header(s)",
+                    recovered.report.unsupported_statements, recovered.report.unresolved_calls,
+                    recovered.report.withheld_functions, recovered.report.withheld_control,
+                ));
+            }
             selected.interpretation.recovery = Some(recovered.report);
             let mut selected_parse = parse(selected.source.as_bytes());
             for item in &mut selected_parse.program.items {

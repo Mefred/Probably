@@ -371,6 +371,45 @@ gates before existing structural scoring. It does not yet score individual
 semantic loss categories against one another. The executable IR is the
 authoritative account of execution.
 
+### 6.4 Compositional recovery
+
+At I2 and I3 the layout pass can propose changes to individual statements
+before whole-region dependency pruning. A syntactically isolated unresolved
+call with no nested calls can be omitted while the surrounding statements
+survive. The omitted call and its potentially observable effects remain in
+the recovery report. Calls whose values feed assignments or returns still
+withhold dependent regions. Emptying a required block can invalidate the
+projection. A flat script with evidence of a qualified call can enter this
+path without indentation blocks.
+
+A top-level assignment from a byte literal can supply a later loop over the
+same binding. The pass requires a single direct write, 4–64 integer rows,
+and a constant difference verified across every row. An inferred helper
+reconstructs an integer array and returns it to the recovered assignment.
+The loop consumes that array in the ordinary typed IR. Explanations attribute
+both the literal and its consumer. There are at most four such bindings per
+candidate, and a producer is removed if its identified consumer is withheld.
+
+The verification pass treats a recovered script's unit entry as a
+call-site constraint source. It reuses the existing bounded signature solver.
+Inferred signatures are emitted explicitly when reparsing the annotated source
+and lowering at I0 reproduces equivalent verified IR. Compilation can still
+select other complete interpretations if a regional hypothesis fails.
+
+The partial or mixed candidate competes with available structural and legacy
+alternatives. It loses one point per withheld statement up to twelve points
+and another two per omitted standalone call up to eight points. Individual
+effects are speculative losses and the score is a heuristic. I3 can use bounded
+execution when ranking the competing interpretations. The new work is charged
+for token scans, literal checks, candidate validation, and signature analysis.
+
+This pass supports only direct, top-level affine literal bindings. The
+dependency analysis still reasons conservatively over complete control and
+declaration regions. It cannot salvage an independent return from a function
+that contains an unresolved value-producing assignment. No new global type
+solver, record-field anti-unification, or binary alignment search is added.
+
+
 ## 7. Semantic repair and inference
 
 After interpretation selection, `repair_program` runs over the merged AST. At level 0 it stops immediately. At level 1 and above it:

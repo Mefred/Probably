@@ -3,7 +3,7 @@
 use crate::analyze::Candidate;
 use crate::options::{Budget, CompileOptions};
 use crate::result::{Interpretation, InterpretationKind};
-use crate::structure::Region;
+use crate::structure::{Evidence, Origin, Region};
 use probably_syntax::{parse, Span, Token, TokenKind};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write;
@@ -18,6 +18,13 @@ pub struct RecoveredStatement {
     pub projected: bool,
     pub calls: Vec<RecoveredCall>,
     pub blocked_by: Option<WithheldDependency>,
+    pub decision: Option<ProjectionDecision>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProjectionDecision {
+    OmittedCall,
+    ReconstructedArray,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -406,8 +413,188 @@ fn raw<'a>(bytes: &'a [u8], token: &Token) -> Option<&'a str> {
     std::str::from_utf8(token.raw(bytes)?).ok()
 }
 
-fn project(lines: &[&Line<'_>], bytes: &[u8]) -> Option<String> {
+#[derive(Default)]
+struct Projection {
+    omitted: BTreeSet<usize>,
+    arrays: BTreeMap<usize, ArrayBinding>,
+}
+
+struct ArrayBinding {
+    name: String,
+    helper: String,
+    first: i64,
+    step: i64,
+    count: usize,
+    literal: Region,
+    consumer: Region,
+}
+
+impl ArrayBinding {
+    fn helper_source(&self, source: &mut String) {
+        let zeros = vec![0; self.count];
+        writeln!(
+            source,
+            "fn {}() -> [int] {{\nlet mut values = {zeros:?}\nfor index in 0..{} {{\nvalues[index] = ({}) + index * ({})\n}}\nreturn values\n}}",
+            self.helper, self.count, self.first, self.step
+        ).unwrap();
+    }
+
+    fn evidence(&self) -> Evidence {
+        Evidence {
+            origin: Origin::Inferred,
+            construct: self.helper.clone(),
+            relationship: format!(
+                "all {} integers in the byte literal satisfy {} + index * {}; the array supplies the loop over {}",
+                self.count, self.first, self.step, self.name
+            ),
+            regions: vec![self.literal.clone(), self.consumer.clone()],
+        }
+    }
+}
+
+fn projection_edits(
+    lines: &[Line<'_>],
+    reports: &[RecoveredStatement],
+    input: &[u8],
+    budget: &mut Budget,
+) -> Projection {
+    use TokenKind::*;
+    let mut edits = Projection::default();
+    if !budget.charge(lines.iter().map(|line| line.tokens.len() as u64).sum()) {
+        return edits;
+    }
+    let mut consumers = BTreeMap::new();
+    let mut writes = BTreeMap::new();
+    let mut names = BTreeSet::new();
+    for line in lines {
+        for token in line.tokens {
+            if let Identifier(name) = &token.kind {
+                names.insert(name.as_str());
+            }
+        }
+        if line.indent != 0 {
+            continue;
+        }
+        match line.tokens {
+            [head, variable, membership, Token {
+                kind: Identifier(name),
+                ..
+            }, colon]
+                if head.kind == KwFor
+                    && matches!(variable.kind, Identifier(_))
+                    && membership.kind == KwIn
+                    && colon.kind == Colon =>
+            {
+                consumers.entry(name.as_str()).or_insert(line);
+            }
+            [Token {
+                kind: Identifier(name),
+                ..
+            }, op, ..]
+                if matches!(
+                    op.kind,
+                    Eq | PlusEq | MinusEq | StarEq | SlashEq | PercentEq
+                ) =>
+            {
+                *writes.entry(name.as_str()).or_insert(0usize) += 1;
+            }
+            _ => {}
+        }
+    }
+    for (line, report) in lines.iter().zip(reports) {
+        // A standalone call with no nested calls or assignment can be
+        // withheld as an effect; no executable replacement value is made.
+        if let [call] = report.calls.as_slice() {
+            if report.unresolved.contains(&"unresolved call")
+                && call.callee.bytes.start == line.span.start
+                && line.tokens.last().is_some_and(|token| token.kind == RParen)
+                && line
+                    .tokens
+                    .iter()
+                    .filter(|token| matches!(token.kind, LParen | RParen))
+                    .count()
+                    == 2
+            {
+                edits.omitted.insert(line.span.start);
+            }
+        }
+        if line.indent != 0 || edits.arrays.len() == 4 {
+            continue;
+        }
+        let [Token {
+            kind: Identifier(name),
+            ..
+        }, equal, token @ Token {
+            kind: Str(value), ..
+        }] = line.tokens
+        else {
+            continue;
+        };
+        let Some(consumer) = consumers.get(name.as_str()) else {
+            continue;
+        };
+        if equal.kind != Eq
+            || writes.get(name.as_str()) != Some(&1)
+            || consumer.span.start <= line.span.end
+            || !matches!(
+                literal_prefix(token.raw(input).unwrap_or_default()),
+                b"b" | b"B"
+            )
+            || value.len() > 1024
+            || !budget.charge(value.len() as u64)
+        {
+            continue;
+        }
+        let Some(values) = value
+            .trim_ascii()
+            .split(|byte| *byte == b'\n')
+            .take(65)
+            .map(|row| {
+                std::str::from_utf8(row.trim_ascii())
+                    .ok()?
+                    .parse::<i32>()
+                    .ok()
+                    .map(i64::from)
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        if !(4..=64).contains(&values.len()) {
+            continue;
+        }
+        let first = values[0];
+        let step = values[1] - first;
+        if values.windows(2).any(|pair| pair[1] - pair[0] != step) {
+            continue;
+        }
+        let helper = format!("__probably_array_{}", edits.arrays.len());
+        if names.contains(helper.as_str()) {
+            continue;
+        }
+        edits.arrays.insert(
+            line.span.start,
+            ArrayBinding {
+                name: name.clone(),
+                helper,
+                first,
+                step,
+                count: values.len(),
+                literal: region(token.span),
+                consumer: region(consumer.span),
+            },
+        );
+    }
+    edits
+}
+
+fn project(lines: &[&Line<'_>], bytes: &[u8], edits: &Projection) -> Option<String> {
     let mut result = String::new();
+    for line in lines {
+        if let Some(binding) = edits.arrays.get(&line.span.start) {
+            binding.helper_source(&mut result);
+        }
+    }
     let mut blocks = Vec::new();
     let mut locals = vec![Vec::new()];
     for (i, line) in lines.iter().enumerate() {
@@ -447,7 +634,12 @@ fn project(lines: &[&Line<'_>], bytes: &[u8]) -> Option<String> {
             }
             locals.push(bindings);
         }
-        writeln!(result, "{}", translate(line, bytes, &mut locals)?).unwrap();
+        if let Some(binding) = edits.arrays.get(&line.span.start) {
+            locals.last_mut()?.push(binding.name.clone());
+            writeln!(result, "let mut {} = {}()", binding.name, binding.helper).unwrap();
+        } else {
+            writeln!(result, "{}", translate(line, bytes, &mut locals)?).unwrap();
+        }
     }
     for _ in blocks {
         result.push_str("}\n");
@@ -459,6 +651,8 @@ pub(crate) struct Discovery {
     pub report: Recovery,
     pub executable: Option<Candidate>,
     pub structural: Option<Candidate>,
+    pub total_functions: usize,
+    pub total_control: usize,
 }
 
 pub(crate) fn inspect(
@@ -467,23 +661,30 @@ pub(crate) fn inspect(
     budget: &mut Budget,
 ) -> Option<Discovery> {
     let limit = [0, 8192, 32768, 65536][options.inference_level as usize];
-    if input.len() > limit
-        || !input.split(|b| *b == b'\n').any(|line| {
-            let line = line.trim_ascii();
-            [
-                b"def ".as_slice(),
-                b"fn ",
-                b"function ",
-                b"for ",
-                b"while ",
-                b"if ",
-            ]
-            .iter()
-            .any(|prefix| line.starts_with(prefix))
-                && line.ends_with(b":")
-        })
-        || !budget.charge(input.len() as u64)
-    {
+    if input.len() > limit {
+        return None;
+    }
+    let has_layout_hint = input.split(|b| *b == b'\n').any(|line| {
+        let line = line.trim_ascii();
+        [
+            b"def ".as_slice(),
+            b"fn ",
+            b"function ",
+            b"for ",
+            b"while ",
+            b"if ",
+        ]
+        .iter()
+        .any(|prefix| line.starts_with(prefix))
+            && line.ends_with(b":")
+    });
+    let has_script_hint = options.inference_level >= 2
+        && input.contains(&b'.')
+        && input.contains(&b'(')
+        && input.contains(&b'\n')
+        && !input.iter().any(|byte| matches!(byte, b'{' | b'}'))
+        && probably_syntax::probably_text(input);
+    if (!has_layout_hint && !has_script_hint) || !budget.charge(input.len() as u64) {
         return None;
     }
     let lexical = probably_syntax::lexer::lex_layout(input);
@@ -491,7 +692,20 @@ pub(crate) fn inspect(
     let justified = lines
         .windows(2)
         .any(|pair| layout_header(&pair[0]) && pair[1].indent > pair[0].indent);
-    if !justified {
+    let has_qualified_call = has_script_hint
+        && lines.len() >= 2
+        && !lexical
+            .tokens
+            .iter()
+            .any(|token| matches!(token.kind, TokenKind::LBrace | TokenKind::RBrace))
+        && lines.iter().any(|line| {
+            line.tokens.windows(3).any(|tokens| {
+                tokens[0].kind == TokenKind::Dot
+                    && matches!(tokens[1].kind, TokenKind::Identifier(_))
+                    && tokens[2].kind == TokenKind::LParen
+            })
+        });
+    if !justified && !has_qualified_call {
         return None;
     }
 
@@ -499,6 +713,7 @@ pub(crate) fn inspect(
     let mut report = Recovery::default();
     let mut scope = None;
     let mut literals = Vec::new();
+    let mut binary_literals = Vec::new();
     for line in &lines {
         if scope.is_some_and(|(_, indent)| indent >= line.indent) {
             scope = None;
@@ -518,6 +733,7 @@ pub(crate) fn inspect(
             projected: false,
             calls: recover_calls(line),
             blocked_by: None,
+            decision: None,
         });
         for token in line.tokens {
             if let TokenKind::Str(value) = &token.kind {
@@ -532,7 +748,7 @@ pub(crate) fn inspect(
                 });
                 if options.inference_level >= 2
                     && value.len() <= 2048
-                    && literals.len() < 16
+                    && literals.len() < 12
                     && value.contains(&b'\n')
                     && matches!(prefix, b"" | b"r" | b"b" | b"R" | b"B")
                 {
@@ -540,55 +756,24 @@ pub(crate) fn inspect(
                 }
             }
         }
-        if options.inference_level >= 2 && literals.len() < 16 {
-            // An explicit byte-like array can contribute a fixed record layout.
-            if let Some(start) = line
-                .tokens
-                .iter()
-                .position(|t| t.kind == TokenKind::LBracket)
-            {
-                if let Some(end) = line
-                    .tokens
-                    .iter()
-                    .rposition(|t| t.kind == TokenKind::RBracket)
-                {
-                    if end > start + 1 {
-                        let values: Option<Vec<u8>> = line.tokens[start + 1..end]
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, t)| {
-                                if i % 2 == 1 && t.kind == TokenKind::Comma {
-                                    return None;
-                                }
-                                Some(match t.kind {
-                                    TokenKind::Int(n) if i % 2 == 0 => u8::try_from(n).ok(),
-                                    _ => None,
-                                })
-                            })
-                            .collect();
-                        if let Some(values) = values.filter(|v| v.len() >= 12) {
-                            // Kept separately from decoded strings so source ranges
-                            // describe the array literal as a whole.
-                            let span = line.tokens[start].span.merge(line.tokens[end].span);
-                            report.literals.push(Literal {
-                                region: region(span),
-                                prefix: "array".into(),
-                                spelling: String::from_utf8_lossy(&input[span.start..span.end])
-                                    .into_owned(),
-                                multiline: false,
-                            });
-                            // At most one explicit array hypothesis per statement.
-                            literals.push((values, region(span)));
-                        }
-                    }
-                }
+        if options.inference_level >= 2 && binary_literals.len() < 4 {
+            if let Some((values, span)) = byte_array(line.tokens) {
+                report.literals.push(Literal {
+                    region: region(span),
+                    prefix: "array".into(),
+                    spelling: String::from_utf8_lossy(&input[span.start..span.end]).into_owned(),
+                    multiline: false,
+                });
+                binary_literals.push((values, region(span)));
             }
         }
     }
+    literals.extend(binary_literals);
+    literals.sort_by_key(|(_, source)| source.bytes.start);
 
     let all: Vec<_> = lines.iter().collect();
     let whole = (report.unsupported_statements == 0)
-        .then(|| project(&all, input))
+        .then(|| project(&all, input, &Projection::default()))
         .flatten()
         .and_then(|source| verified_projection(source, options, budget));
     let structural = if whole.is_none() {
@@ -597,12 +782,33 @@ pub(crate) fn inspect(
         None
     };
     let mut selected_lines = Vec::new();
+    let mut edits = Projection::default();
+    let mut selected_omissions = BTreeSet::new();
     let mut executable = if whole.is_some() {
         selected_lines = all;
         whole
     } else if options.inference_level >= 2 {
-        selected_lines =
-            independent_lines(&lines, &mut report.statements, budget).unwrap_or_default();
+        edits = projection_edits(&lines, &report.statements, input, budget);
+        selected_lines = independent_lines(
+            &lines,
+            &mut report.statements,
+            &edits,
+            &mut selected_omissions,
+            budget,
+        )
+        .unwrap_or_default();
+        // Compose a producer only when its explicit source consumer survived.
+        let orphaned: BTreeSet<_> = edits
+            .arrays
+            .iter()
+            .filter(|(_, binding)| {
+                selected_lines
+                    .binary_search_by_key(&binding.consumer.bytes.start, |line| line.span.start)
+                    .is_err()
+            })
+            .map(|(&start, _)| start)
+            .collect();
+        selected_lines.retain(|line| !orphaned.contains(&line.span.start));
         let has_entry = selected_lines.iter().any(|line| {
             line.indent == 0
                 && (function_name(line) == Some("main") || function_name(line).is_none())
@@ -615,7 +821,7 @@ pub(crate) fn inspect(
                 || matches!(&line.tokens[0].kind, TokenKind::Identifier(name) if name == "print")
         });
         if has_entry && has_work {
-            project(&selected_lines, input)
+            project(&selected_lines, input, &edits)
                 .and_then(|source| verified_projection(source, options, budget))
                 .map(|mut candidate| {
                     candidate.interpretation.summary =
@@ -636,16 +842,46 @@ pub(crate) fn inspect(
             .binary_search_by_key(&line.span.start, |line| line.span.start)
             .is_ok();
     }
-    if let (Some(code), Some(data)) = (&executable, &structural) {
-        if let Some(mixed) = compose(code, data, options, budget) {
-            executable = Some(mixed);
+    let mut omitted = 0;
+    let mut arrays = Vec::new();
+    if executable.is_some() {
+        for statement in &mut report.statements {
+            let start = statement.region.bytes.start;
+            if statement.projected {
+                if let Some(binding) = edits.arrays.get(&start) {
+                    statement.decision = Some(ProjectionDecision::ReconstructedArray);
+                    arrays.push(binding.evidence());
+                }
+            } else if selected_omissions.contains(&start) {
+                statement.decision = Some(ProjectionDecision::OmittedCall);
+                omitted += 1;
+            }
+        }
+    }
+    if arrays.is_empty() {
+        if let (Some(code), Some(data)) = (&executable, &structural) {
+            if let Some(mixed) = compose(code, data, options, budget) {
+                executable = Some(mixed);
+            }
         }
     }
     if let Some(candidate) = &mut executable {
+        if omitted > 0 {
+            candidate.interpretation.evidence.push(format!(
+                "{omitted} standalone call(s) omitted; their effects are unresolved"
+            ));
+        }
+        if !arrays.is_empty() {
+            candidate.interpretation.summary =
+                "verified layout recovery consuming reconstructed numeric arrays".into();
+            candidate.interpretation.provenance.extend(arrays);
+        }
+        let withheld = lines.len() - selected_lines.len();
+        let loss = withheld.min(12) as i64 + 2 * omitted.min(4) as i64;
+        candidate.interpretation.score -= loss;
         candidate.interpretation.evidence.push(format!(
-            "{} projected layout statements, {} withheld",
+            "{} projected layout statements, {withheld} withheld; layout loss penalty {loss}",
             selected_lines.len(),
-            lines.len() - selected_lines.len(),
         ));
     }
     report.projected_statements = selected_lines.len();
@@ -655,13 +891,45 @@ pub(crate) fn inspect(
             .filter(|l| function_name(l).is_some())
             .count();
     let is_control = |line: &Line<'_>| layout_header(line) && function_name(line).is_none();
-    report.withheld_control = lines.iter().filter(|l| is_control(l)).count()
-        - selected_lines.iter().filter(|l| is_control(l)).count();
+    let total_control = lines.iter().filter(|l| is_control(l)).count();
+    report.withheld_control =
+        total_control - selected_lines.iter().filter(|l| is_control(l)).count();
     Some(Discovery {
         report,
         executable,
         structural,
+        total_functions: names.len(),
+        total_control,
     })
+}
+
+fn byte_array(tokens: &[Token]) -> Option<(Vec<u8>, Span)> {
+    use TokenKind::*;
+    for (start, left) in tokens
+        .iter()
+        .enumerate()
+        .filter(|(_, token)| token.kind == LBracket)
+    {
+        let mut values = Vec::new();
+        let mut expect_value = true;
+        for token in tokens.iter().skip(start + 1).take(513) {
+            match token.kind {
+                Int(number) if expect_value => {
+                    let Ok(byte) = u8::try_from(number) else {
+                        break;
+                    };
+                    values.push(byte);
+                    expect_value = false;
+                }
+                Comma if !expect_value => expect_value = true,
+                RBracket if (12..=256).contains(&values.len()) => {
+                    return Some((values, left.span.merge(token.span)));
+                }
+                _ => break,
+            }
+        }
+    }
+    None
 }
 
 /// Follow dependencies between complete layout regions. An unsupported write
@@ -669,6 +937,8 @@ pub(crate) fn inspect(
 fn independent_lines<'a, 'source>(
     lines: &'a [Line<'source>],
     statements: &mut [RecoveredStatement],
+    edits: &Projection,
+    selected_omissions: &mut BTreeSet<usize>,
     budget: &mut Budget,
 ) -> Option<Vec<&'a Line<'source>>> {
     use TokenKind::*;
@@ -691,10 +961,12 @@ fn independent_lines<'a, 'source>(
     let mut withheld = vec![false; regions.len()];
     let mut pending = VecDeque::new();
     for (id, range) in regions.iter().enumerate() {
-        if statements[range.clone()]
-            .iter()
-            .any(|stmt| !stmt.unresolved.is_empty())
-        {
+        if statements[range.clone()].iter().any(|stmt| {
+            let start = stmt.region.bytes.start;
+            !stmt.unresolved.is_empty()
+                && !edits.omitted.contains(&start)
+                && !edits.arrays.contains_key(&start)
+        }) {
             withheld[id] = true;
             pending.push_back(id);
         }
@@ -792,6 +1064,14 @@ fn independent_lines<'a, 'source>(
             .zip(withheld)
             .filter(|(_, withheld)| !withheld)
             .flat_map(|(range, _)| &lines[range])
+            .filter(|line| {
+                if edits.omitted.contains(&line.span.start) {
+                    selected_omissions.insert(line.span.start);
+                    false
+                } else {
+                    true
+                }
+            })
             .collect(),
     )
 }
@@ -814,26 +1094,111 @@ fn verified_projection(
     {
         return None;
     }
+    // The layout script entry contains recovered calls. It is an ordinary
+    // caller in this candidate even when the parser had to supply its name.
+    for item in &mut parsed.program.items {
+        if let probably_syntax::Item::Function(function) = item {
+            if function.name == "main" && function.synthesized {
+                function.synthesized = false;
+                function.ret = Some(probably_syntax::TypeExpr::Named(
+                    "unit".into(),
+                    Span::empty(0),
+                ));
+            }
+        }
+    }
+    let mut propagation = Budget::new(budget.remaining().min(2000));
     let lowered = crate::lower::lower_program(
         &mut parsed.program,
         options.inference_level,
-        &mut Budget::new(2000),
+        &mut propagation,
         None,
     );
+    budget.charge(propagation.spent);
     if !lowered.repairs.is_empty() || probably_ir::verify(&lowered.module).is_err() {
         return None;
     }
+    let (source, signatures_pinned) =
+        stable_projection_source(parsed.program, &lowered.module, budget);
     let kind = InterpretationKind::Repaired;
-    Some(Candidate {
-        source: probably_syntax::pretty_program(&parsed.program),
+    let mut interpretation = Interpretation::new(
         kind,
-        interpretation: Interpretation::new(
-            kind,
-            90,
-            "verified indentation-based semantic recovery",
-            110,
-        ),
+        90,
+        "verified indentation-based semantic recovery",
+        110,
+    );
+    if signatures_pinned {
+        interpretation.evidence.push(
+            "inferred signatures emitted explicitly after equivalent zero-inference lowering"
+                .into(),
+        );
+    }
+    Some(Candidate {
+        source,
+        kind,
+        interpretation,
     })
+}
+
+fn stable_projection_source(
+    mut program: probably_syntax::Program,
+    module: &probably_ir::Module,
+    budget: &mut Budget,
+) -> (String, bool) {
+    use probably_ir::Type;
+    use probably_syntax::{Item, TypeExpr};
+
+    fn syntax_type(ty: &Type) -> TypeExpr {
+        let span = Span::empty(0);
+        match ty {
+            Type::Array(inner) => TypeExpr::Array(Box::new(syntax_type(inner)), span),
+            other => TypeExpr::Named(other.name(), span),
+        }
+    }
+
+    let original = probably_syntax::pretty_program(&program);
+    let functions: BTreeMap<_, _> = module
+        .functions
+        .iter()
+        .map(|f| (f.name.as_str(), f))
+        .collect();
+    let mut changed = false;
+    for item in &mut program.items {
+        let Item::Function(decl) = item else { continue };
+        let Some(function) = functions.get(decl.name.as_str()) else {
+            continue;
+        };
+        for (param, id) in decl.params.iter_mut().zip(&function.params) {
+            if let (None, Some(ty)) = (&param.ty, function.local_type(*id)) {
+                param.ty = Some(syntax_type(ty));
+                changed = true;
+            }
+        }
+        if decl.ret.is_none() && function.ret != Type::Unit {
+            decl.ret = Some(syntax_type(&function.ret));
+            changed = true;
+        }
+    }
+    if !changed {
+        return (original, false);
+    }
+    let annotated = probably_syntax::pretty_program(&program);
+    if !budget.charge(annotated.len() as u64) {
+        return (original, false);
+    }
+    let mut parsed = parse(annotated.as_bytes());
+    if parsed.limited || parsed.unknown_bytes != 0 || !parsed.repairs.is_empty() {
+        return (original, false);
+    }
+    let lowered = crate::lower::lower_program(&mut parsed.program, 0, &mut Budget::new(0), None);
+    if lowered.repairs.is_empty()
+        && probably_ir::verify(&lowered.module).is_ok()
+        && probably_ir::print_module(&lowered.module) == probably_ir::print_module(module)
+    {
+        (annotated, true)
+    } else {
+        (original, false)
+    }
 }
 
 fn compose(

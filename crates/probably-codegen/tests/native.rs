@@ -211,3 +211,17 @@ fn recovered_layout_matches() {
         b"def square(x):\n    return x * x\nfor i in range(4):\n    print(square(i))\n",
     );
 }
+
+#[test]
+fn composed_array_and_recovered_computation_match() {
+    same(
+        "recovered-array",
+        br#"values = b"10\n20\n30\n40\n"
+total = 0
+external.log(total)
+for value in values:
+    total += value
+print(total)
+"#,
+    );
+}

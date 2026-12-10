@@ -140,6 +140,21 @@ fn run(args: Args) -> Result<ExitCode, String> {
                     }
                     writeln!(stdout).map_err(|e| e.to_string())?;
                 }
+                if let Some(decision) = &statement.decision {
+                    use probably_compiler::recovery::ProjectionDecision;
+                    let detail = match decision {
+                        ProjectionDecision::OmittedCall => {
+                            "omitted standalone call with unresolved effects"
+                        }
+                        ProjectionDecision::ReconstructedArray => {
+                            "reconstructed integer array for a recovered consumer"
+                        }
+                    };
+                    writeln!(stdout, "  projection: {detail}").map_err(|e| e.to_string())?;
+                } else if statement.projected {
+                    writeln!(stdout, "  projection: recovered computation")
+                        .map_err(|e| e.to_string())?;
+                }
                 if let Some(dependency) = &statement.blocked_by {
                     writeln!(
                         stdout,

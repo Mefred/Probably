@@ -194,6 +194,12 @@ module probably {
 
 `--emit-source` prints the selected interpretation’s reconstructed program, including synthesized functions. Verified layout projections and structural candidates produce reparsable Probably source. Legacy repairs can still defer semantic changes to lowering. `--emit-ir` displays the executable interpretation. `--emit-recovered` shows the original layout statements when unsupported operations lead the compiler to choose a different interpretation.
 
+With compositional inference, an unsupported standalone call can be left out
+while a surrounding calculation survives. The recovery view records the
+omitted effect. A numerical byte literal can also supply a recovered loop
+when its declaration and the loop identify the same input. Probably now has
+some evidence that the numbers were going somewhere.
+
 ## How this is somehow implemented
 
 ```text

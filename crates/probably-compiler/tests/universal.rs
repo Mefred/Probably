@@ -751,3 +751,160 @@ print(square(3))
         "9\n"
     );
 }
+
+#[test]
+fn composition_retains_computation_inside_a_partially_supported_function() {
+    use probably_compiler::recovery::ProjectionDecision;
+
+    let input = b"def calculate(x):
+    doubled = x * 2
+    external.log(doubled)
+    return doubled + 1
+print(calculate(10))
+";
+    let output = compile(input);
+    assert_eq!(assert_runs(&output, &ExecLimits::default()), "21\n");
+    let report = output.interpretation.recovery.as_ref().unwrap();
+    assert_eq!(report.projected_statements, 4);
+    assert_eq!(report.withheld_functions, 0);
+    assert!(report.statements.iter().any(|s| {
+        s.scope.as_deref() == Some("calculate")
+            && !s.projected
+            && s.decision == Some(ProjectionDecision::OmittedCall)
+    }));
+    assert!(output
+        .interpretation
+        .evidence
+        .iter()
+        .any(|e| e.contains("effects are unresolved")));
+    assert!(output
+        .interpretation
+        .evidence
+        .iter()
+        .any(|e| e.starts_with("candidate score")));
+    assert_eq!(
+        assert_runs(&compile(output.source.as_bytes()), &ExecLimits::default()),
+        "21\n"
+    );
+
+    let dependent = compile(
+        b"def calculate(x):
+    value = external.read(x)
+    return value + 1
+print(calculate(10))
+",
+    );
+    assert_verified(&dependent);
+    let report = dependent.interpretation.recovery.unwrap();
+    assert_eq!(report.withheld_functions, 1);
+    assert!(report
+        .statements
+        .iter()
+        .any(|s| s.blocked_by.as_ref().is_some_and(|d| d.name == "calculate")));
+    assert!(report.statements.iter().all(|s| s.decision.is_none()));
+}
+
+#[test]
+fn source_bound_array_feeds_recovered_loop_and_is_local_to_its_use() {
+    use probably_compiler::recovery::ProjectionDecision;
+
+    let input = r#"values = b"10\n20\n30\n40\n"
+total = 0
+external.log(total)
+for value in values:
+    total += value
+print(total)
+"#;
+    let output = compile(input.as_bytes());
+    assert_eq!(assert_runs(&output, &ExecLimits::default()), "100\n");
+    let report = output.interpretation.recovery.as_ref().unwrap();
+    assert_eq!(
+        report.statements[0].decision,
+        Some(ProjectionDecision::ReconstructedArray)
+    );
+    let evidence = &output.interpretation.provenance[0];
+    assert_eq!(evidence.regions.len(), 2);
+    assert_eq!(
+        &input[evidence.regions[1].bytes.clone()],
+        "for value in values:"
+    );
+    assert!(output
+        .source
+        .contains("values[index] = (10) + index * (10)"));
+    assert_eq!(
+        assert_runs(&compile(output.source.as_bytes()), &ExecLimits::default()),
+        "100\n"
+    );
+
+    let modified = input.replace("log(total)", "log(12345)");
+    let local = compile(modified.as_bytes());
+    assert_eq!(local.source, output.source);
+    assert_eq!(print_module(&local.module), print_module(&output.module));
+    let edited = input.replace(r"10\n20\n30\n40", r"20\n30\n40\n50");
+    let shifted = compile(edited.as_bytes());
+    assert_eq!(assert_runs(&shifted, &ExecLimits::default()), "140\n");
+    assert!(shifted.source.contains("total += value"));
+    assert_eq!(
+        &shifted.source[shifted.source.find("fn main").unwrap()..],
+        &output.source[output.source.find("fn main").unwrap()..]
+    );
+    for size in [0, input.len() as u64, input.len() as u64 + 50, 250] {
+        let bounded = compile_bytes(
+            "bounded",
+            input.as_bytes(),
+            &CompileOptions {
+                inference_budget: size,
+                ..CompileOptions::default()
+            },
+        );
+        assert_verified(&bounded);
+        assert!(bounded.stats.budget_spent <= size);
+    }
+}
+
+#[test]
+fn silent_canonical_program_has_no_speculative_layout_projection() {
+    for level in 0..=3 {
+        let output = compile_level(b"fn unused() {}\nfn main() { let value = 7 }\n", level);
+        assert_eq!(output.interpretation.kind, InterpretationKind::Canonical);
+        assert!(output.interpretation.recovery.is_none());
+        assert_eq!(assert_runs(&output, &ExecLimits::default()), "");
+    }
+}
+
+#[test]
+fn flat_scripts_distinguish_side_effect_omission_from_missing_values() {
+    let independent = compile(b"x = 10\nexternal.log(x)\nprint(x * 2)\n");
+    assert_eq!(assert_runs(&independent, &ExecLimits::default()), "20\n");
+    let dependent = compile(b"x = external.read()\nprint(x * 2)\n");
+    assert_verified(&dependent);
+    let recovery = dependent.interpretation.recovery.unwrap();
+    assert_eq!(recovery.projected_statements, 0);
+    assert_eq!(
+        recovery.statements[1].blocked_by.as_ref().unwrap().name,
+        "x"
+    );
+}
+
+#[test]
+fn composed_call_site_types_round_trip_without_signature_inference() {
+    let output = compile(
+        b"def scale(x):
+    external.log(x)
+    return x * 2.0
+print(scale(1.25))
+",
+    );
+    assert_eq!(assert_runs(&output, &ExecLimits::default()), "2.5\n");
+    assert!(output.source.contains("fn scale(x: float) -> float"));
+    let replay = compile_bytes(
+        "replay",
+        output.source.as_bytes(),
+        &CompileOptions {
+            inference_level: 0,
+            inference_budget: 0,
+            ..CompileOptions::default()
+        },
+    );
+    assert_eq!(assert_runs(&replay, &ExecLimits::default()), "2.5\n");
+}

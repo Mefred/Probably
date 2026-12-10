@@ -14,6 +14,7 @@ parser.add_argument("before", type=Path)
 parser.add_argument("after", type=Path)
 parser.add_argument("--readme", type=Path, default=Path("README.md"))
 parser.add_argument("--script", type=Path, default=Path(__file__))
+parser.add_argument("--original-script", type=Path, default=Path(__file__).with_name("fixtures") / "phase2_single_file.py")
 parser.add_argument("--repeat", type=int, default=7)
 args = parser.parse_args()
 
@@ -40,6 +41,11 @@ fixtures = {
     "field_edit": mixed.replace(b"3,30", b"3,31"),
     "unrelated_edit": mixed.replace(b"context", b"contexts"),
     "benchmark_script": args.script.read_bytes(),
+    "original_script": args.original_script.read_bytes(),
+    "partial_function": b"def calculate(x):\n    doubled = x * 2\n    external.log(doubled)\n    return doubled + 1\nprint(calculate(10))\n",
+    "independent_call": b"def double(x):\n    return x * 2\nx = 10\nexternal.log(x)\nprint(double(x))\n",
+    "dependent_call": b"def double(x):\n    return x * 2\nx = external.read()\nprint(double(x))\nprint(double(6))\n",
+    "bound_array": br'values = b"10\n20\n30\n40\n"' + b"\ntotal = 0\nexternal.log(total)\nfor value in values:\n    total += value\nprint(total)\n",
     "indentation": b"def square(x):\n    return x * x\nfor i in range(4):\n    print(square(i))\n",
     "external": b"def run(data, *flags):\n    result = service.run(flags, input=data)\n    return result\n",
     "raw_literal": br'def greet():' + b"\n" + br'    print(r"\s+")' + b"\ngreet()\n",
@@ -49,6 +55,10 @@ fixtures = {
     "pseudocode": b"for i in [1, 2, 3]:\n    if i > 1 and i < 4:\n        print(i)\n",
     "unsupported_layout": b"def test(source):\n    x, y = source\n    if x in y:\n        return {'x': x}\n",
 }
+
+fixtures["bound_array_edit"] = fixtures["bound_array"].replace(br"10\n20\n30\n40", br"20\n30\n40\n50")
+fixtures["omission_edit"] = fixtures["bound_array"].replace(b"log(total)", b"log(12345)")
+composition_cases = ("partial_function", "independent_call", "dependent_call", "bound_array", "bound_array_edit", "omission_edit")
 
 
 def normalize(ir):
@@ -89,16 +99,16 @@ def measure(binary, level, name, data):
         "attributed_bytes": len(spans),
         "stats": stats,
         "run_exit": output.returncode,
-        "output": output.stdout.decode() if name in ("canonical", "damaged", "alternative", "indentation", "raw_literal", "multiline") else None,
+        "output": output.stdout.decode() if name in ("canonical", "damaged", "alternative", "indentation", "raw_literal", "multiline", *composition_cases) else None,
     }
     if level == 2 and name in ("canonical", "damaged", "readme", "numeric", "records", "mixed",
-                               "benchmark_script", "indentation", "external", "raw_literal", "multiline", "random"):
+                               "benchmark_script", "original_script", "indentation", "external", "raw_literal", "multiline", "random", *composition_cases):
         source = run(binary, level, data, "--emit-source").stdout
         round_trip = run(binary, level, source, "--run", check=False)
         measured["round_trip_output_equal"] = (output.returncode, output.stdout) == (round_trip.returncode, round_trip.stdout)
         measured["source"] = source.decode()
         measured["explanation"] = explain
-        if name in ("benchmark_script", "indentation", "external"):
+        if name in ("benchmark_script", "original_script", "indentation", "external", *composition_cases):
             measured["ir"] = result.stdout.decode()
             recovery = run(binary, level, data, "--emit-recovered", check=False)
             if recovery.returncode == 0:
@@ -113,6 +123,7 @@ def measure(binary, level, name, data):
 report = {
     "readme_sha256": hashlib.sha256(fixtures["readme"]).hexdigest(),
     "script_sha256": hashlib.sha256(fixtures["benchmark_script"]).hexdigest(),
+    "original_script_sha256": hashlib.sha256(fixtures["original_script"]).hexdigest(),
     "runs": {},
 }
 for version, binary in (("before", args.before), ("after", args.after)):

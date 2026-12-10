@@ -144,3 +144,80 @@ source, IR, and explanations. The selected executable iterates the four
 numeric rows in the byte literal and the four fixed-width binary records in
 the integer array. A regression test also compiles the current benchmark
 script directly from the repository.
+
+## Phase 4 comparison
+
+[Phase 4 raw results](phase4_results.json) compare against `bc3dfa2` with
+the README and current benchmark input frozen at that commit. The original
+Phase 2 script is a separate [fixture](fixtures/phase2_single_file.py).
+
+```sh
+baseline=$(mktemp -d)
+git archive bc3dfa2 | tar -x -C "$baseline"
+cargo build --offline --manifest-path "$baseline/Cargo.toml"
+cargo build --offline
+python3 benchmarks/single_file.py "$baseline/target/debug/probably" target/debug/probably \
+    --readme "$baseline/README.md" --script "$baseline/benchmarks/single_file.py" \
+    > /tmp/probably-phase4.json
+```
+
+Both builds completed bounded execution and matched repeated IR and explanations
+for 34 inputs at all four levels, for 272 total cases. Nineteen tested I2 source
+round trips matched output and exit status in each build. Normalized I2 IR
+shapes increased from 22 to 23.
+
+The partially supported function previously selected text statistics. It now
+keeps `doubled = x * 2` and `return doubled + 1`, records the unresolved
+logging effect, and prints `21`. The typed projection also uses the recovered
+entry's call argument types. A regression fixture infers a float argument and
+returns `2.5` when the emitted source is recompiled at I0 with no inference budget.
+
+The bound array fixture previously ran a record printer. Its loop called
+`row_0(10 + index * (10))` and printed each reconstructed value independently.
+The new program includes:
+
+```probably
+fn __probably_array_0() -> [int] {
+    let mut values = [0, 0, 0, 0]
+    for index in 0..4 {
+        values[index] = (10) + index * (10)
+    }
+    return values
+}
+```
+
+The recovered entry assigns the return value to `values`, then uses its
+original `total += value` loop to print `100`. The emitted IR contains a call
+returning `[int]`, indexed stores in the producer, and indexed loads and
+addition in the consumer. The candidate records five projected statements,
+a withheld call with unresolved effects, and the source ranges of the literal
+and consuming loop. It scores 107 against 85 for the literal-printer
+interpretation. Editing the omitted call leaves the reconstructed source and
+IR equal. Shifting the progression by ten changes the output to `140` and
+preserves the reconstructed consumer.
+
+Both frozen Python scripts still select structural programs for their numeric
+and binary literals. The original script retains 51 recovered statements and
+the later script retains 61. Both project zero layout statements. Neither
+offers an executable entry through the remaining supported operations after
+pruning. The bracketed binary data remains recoverable even when a larger
+dictionary contains other literal expressions.
+
+The following values are median milliseconds from seven debug CLI runs at I2.
+They include process startup and inspection output. Peak memory was outside
+this run.
+
+| Input | Baseline ms | Updated ms |
+| --- | ---: | ---: |
+| README | 10.16 | 9.91 |
+| Original Python benchmark | 4.27 | 4.55 |
+| Current benchmark snapshot | 5.02 | 5.70 |
+| Indentation | 1.84 | 2.15 |
+| Independent call | 1.97 | 2.19 |
+| Dependent call | 1.87 | 2.13 |
+| Partial function | 1.86 | 1.82 |
+| Bound array | 2.10 | 2.68 |
+| Numeric records | 2.08 | 2.18 |
+| Binary records | 2.14 | 2.21 |
+| Repetitive bytes | 8.46 | 8.01 |
+| Random bytes | 4.51 | 4.35 |
