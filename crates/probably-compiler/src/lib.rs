@@ -5,6 +5,7 @@
 
 pub mod analyze;
 pub mod expr;
+mod intent;
 pub mod lower;
 pub mod options;
 pub mod pipeline;

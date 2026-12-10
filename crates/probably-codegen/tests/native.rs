@@ -225,3 +225,15 @@ print(total)
 "#,
     );
 }
+
+#[test]
+fn informal_calls_match_reference_execution() {
+    same(
+        "informal-arguments",
+        b"print how are you doing?\nprint 5 + 5\n",
+    );
+    same(
+        "informal-signatures",
+        b"fn square(x: int) -> int { return x * x }\nprint square 5\n",
+    );
+}

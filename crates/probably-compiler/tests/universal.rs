@@ -908,3 +908,140 @@ print(scale(1.25))
     );
     assert_eq!(assert_runs(&replay, &ExecLimits::default()), "2.5\n");
 }
+
+#[test]
+fn operation_recovery_preserves_arguments_at_every_level() {
+    for level in 0..=3 {
+        for (source, expected) in [
+            ("print hello", "hello\n"),
+            ("print hello world", "hello world\n"),
+            ("print how are you doing?", "how are you doing?\n"),
+            ("print(hello world)", "hello world\n"),
+            ("print(hello world!)", "hello world!\n"),
+            ("print \"hello\"", "hello\n"),
+            ("print 42", "42\n"),
+            ("print 5 + 5", "10\n"),
+            ("print true", "true\n"),
+            ("print café\tdu  matin?", "café\tdu  matin?\n"),
+            ("let x = 42\nprint x", "42\n"),
+            ("print hello\nprint goodbye", "hello\ngoodbye\n"),
+            ("print(hello\nprint goodbye", "hello\ngoodbye\n"),
+        ] {
+            let output = compile_level(source.as_bytes(), level);
+            assert_eq!(
+                assert_runs(&output, &ExecLimits::default()),
+                expected,
+                "{source} at I{level}"
+            );
+            let replay = compile_level(output.source.as_bytes(), level);
+            assert_eq!(assert_runs(&replay, &ExecLimits::default()), expected);
+        }
+    }
+}
+
+#[test]
+fn signatures_drive_arguments_and_joint_repairs() {
+    for (source, expected) in [
+        ("pritn hello world", "hello world\n"),
+        (
+            "fn greet(name: str) { print(\"Hello, \" + name) }\ngreet Alice",
+            "Hello, Alice\n",
+        ),
+        (
+            "fn square(x: int) -> int { return x * x }\nprint square 5",
+            "25\n",
+        ),
+        (
+            "fn add(x: int, y: int) -> int { return x + y }\nprint add 2, 3",
+            "5\n",
+        ),
+        (
+            "fn add(x: int, y: int) -> int { return x + y }\nprint add 2 3",
+            "5\n",
+        ),
+        ("let x = 5 print x", "5\n"),
+        ("let message = hello world\nprint message", "hello world\n"),
+    ] {
+        let output = compile(source.as_bytes());
+        assert_eq!(
+            assert_runs(&output, &ExecLimits::default()),
+            expected,
+            "{source}"
+        );
+        assert!(output
+            .interpretation
+            .evidence
+            .iter()
+            .any(|e| e.starts_with("candidate score")));
+    }
+    let output = compile(b"print how are you doing?");
+    let argument = output
+        .interpretation
+        .provenance
+        .iter()
+        .find(|p| p.relationship.contains("inferred string"))
+        .unwrap();
+    assert_eq!(argument.regions[0].bytes, 6..24);
+    assert!(output
+        .repairs
+        .iter()
+        .any(|r| r.message.contains("quotation")));
+}
+
+#[test]
+fn intent_recovery_respects_lexical_boundaries_and_budgets() {
+    for source in [
+        &b"The word print appears in this sentence."[..],
+        b"print unknown + 2",
+        b"print(unknown + 2)",
+        b"// print fake instruction\nfn main() {}",
+        b"fn main() { let note = \"print fake instruction\" }",
+        b"\xff\x00print hello\x00\xfe",
+        b"fn main() { print(2 + 3) }",
+    ] {
+        let output = compile(source);
+        assert_verified(&output);
+        assert!(
+            !output
+                .interpretation
+                .summary
+                .contains("operation and argument"),
+            "{source:?}"
+        );
+    }
+    let bounded = compile_bytes(
+        "budget",
+        b"print hello world",
+        &CompileOptions {
+            inference_budget: 0,
+            ..CompileOptions::default()
+        },
+    );
+    assert_verified(&bounded);
+    assert!(bounded
+        .interpretation
+        .evidence
+        .iter()
+        .any(|e| e.contains("scan exceeds remaining inference budget")));
+    let exhausted = compile_bytes(
+        "budget",
+        b"print hello world",
+        &CompileOptions {
+            inference_budget: 17,
+            ..CompileOptions::default()
+        },
+    );
+    assert_verified(&exhausted);
+    assert!(exhausted
+        .interpretation
+        .evidence
+        .iter()
+        .any(|e| e.contains("candidate exceeded the verification budget")));
+    let long = format!("print {}", "word ".repeat(10000));
+    let output = compile(long.as_bytes());
+    assert_verified(&output);
+    assert!(!output
+        .interpretation
+        .summary
+        .contains("operation and argument"));
+}

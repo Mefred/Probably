@@ -22,6 +22,11 @@ pub struct ParseOutput {
 }
 
 pub fn parse(bytes: &[u8]) -> ParseOutput {
+    parse_with_tokens(bytes).0
+}
+
+/// Retain the original lexer output for source-backed recovery alternatives.
+pub fn parse_with_tokens(bytes: &[u8]) -> (ParseOutput, Vec<Token>) {
     let LexOutput {
         tokens,
         repairs: lex_repairs,
@@ -37,7 +42,7 @@ pub fn parse(bytes: &[u8]) -> ParseOutput {
         limited: false,
     };
     let program = parser.parse_program();
-    ParseOutput {
+    let output = ParseOutput {
         program,
         repairs: parser.repairs,
         warnings: parser.warnings,
@@ -45,7 +50,8 @@ pub fn parse(bytes: &[u8]) -> ParseOutput {
         limited: parser.limited,
         token_count,
         lex_repairs: lex_repairs.len(),
-    }
+    };
+    (output, parser.tokens)
 }
 
 struct Parser {

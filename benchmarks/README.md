@@ -221,3 +221,83 @@ this run.
 | Binary records | 2.14 | 2.21 |
 | Repetitive bytes | 8.46 | 8.01 |
 | Random bytes | 4.51 | 4.35 |
+
+## Phase 5 comparison
+
+[Phase 5 raw results](phase5_results.json) compare against `fa7febd`.
+The suite keeps the broader corpus and adds fourteen positive and three
+negative intent fixtures. The eight initial examples have source, typed IR,
+explanations and runtime output recorded at all four levels.
+
+```sh
+baseline=$(mktemp -d)
+git archive fa7febd | tar -x -C "$baseline"
+cargo build --offline --manifest-path "$baseline/Cargo.toml"
+cargo build --offline
+python3 benchmarks/single_file.py "$baseline/target/debug/probably" target/debug/probably \
+    --readme "$baseline/README.md" --script "$baseline/benchmarks/single_file.py" \
+    > /tmp/probably-phase5.json
+```
+
+| Level | Positive outputs before | Positive outputs after | Negative fixtures selecting intent recovery after |
+| --- | ---: | ---: | ---: |
+| I0 | 0 of 14 | 10 of 14 | 0 of 3 |
+| I1 | 0 of 14 | 11 of 14 | 0 of 3 |
+| I2 | 0 of 14 | 14 of 14 | 0 of 3 |
+| I3 | 0 of 14 | 14 of 14 | 0 of 3 |
+
+Both versions compiled all 204 cases and produced identical IR and
+explanations on repeated runs. In each version, 203 bounded executions
+succeeded. The later Python script at I0 already hit a division-by-zero
+runtime error in the baseline and continues to do so. All 87 measured source
+round trips matched output and exit status per build. The normalized I2 IR
+for README, both Python snapshots, fixed-width binary records, and the
+composed array fixture matched across versions.
+
+### Primary regression
+
+At every level, `print hello`, `print hello world`,
+`print how are you doing?`, and `pritn hello` previously selected text
+statistics. The lexer retained the question mark as unknown punctuation.
+The parser had no way to turn the bare word sequence into a call, so
+semantic repair never received an operation with its argument. In
+`print(hello world)`, it inserted a comma and lowering supplied two
+zero-valued locals. With a quoted string, a number, or an arithmetic
+expression after `print`, it emitted two disconnected statements and
+executed no print operation.
+
+The updated I2 compiler gives `print how are you doing?` a verified intent
+score of 110 against 50 for text statistics. The argument is taken from
+original bytes `6..24`. The recorded repairs cost four in total for two
+parentheses and quotation marks. The I2 metered budget falls from 144 to
+51 units. The before and after IR below omit file and block metadata.
+
+```text
+before
+    print "probably: text"
+    print "bytes"
+    print 24
+    ... sampled-byte calculations ...
+
+after
+    print "how are you doing?"
+    return
+```
+
+The emitted source contains `print("how are you doing?")`. Reference and
+native executions print `how are you doing?`.
+
+### Timing
+
+Median milliseconds from seven debug CLI runs at I2 include process startup
+and inspection output. Peak memory was outside this run.
+
+| Input | Baseline ms | Updated ms |
+| --- | ---: | ---: |
+| Primary regression | 1.83 | 1.72 |
+| Bare arithmetic | 1.59 | 1.65 |
+| User-defined string call | 1.72 | 1.87 |
+| Canonical program | 1.49 | 1.48 |
+| README | 10.31 | 10.50 |
+| Current Python benchmark snapshot | 6.03 | 5.45 |
+| Random bytes | 3.96 | 3.51 |

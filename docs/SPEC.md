@@ -410,6 +410,49 @@ that contains an unresolved value-producing assignment. No new global type
 solver, record-field anti-unification, or binary alignment search is added.
 
 
+### 6.5 Operation and argument recovery
+
+For a single-file parse that requires recovery, a separate intent candidate
+can edit source at lexical statement boundaries. The lexer already retains
+raw byte spans, including unknown punctuation. The intent pass uses these
+spans to preserve the original contents of inferred strings. It never
+reconstructs literal spelling from normalized token values.
+
+A small set of intrinsic arities and visible declarations constrain argument
+splitting. For a call without parentheses, the print intrinsic has one
+implicit argument. Explicit canonical print calls retain their variadic
+semantics. Text recovery requires a text-compatible operation and a plausible
+word region. Known bindings, already quoted literals, numbers, booleans,
+and arithmetic are kept as expressions. Arguments with commas are split at
+top-level comma boundaries. At higher levels, exact-arity sequences of atoms
+can also provide argument boundaries. Source statements on subsequent lines
+are not consumed as part of an argument.
+
+I0 recognizes direct intrinsic calls. I1 adds visible user signatures. I2
+adds unique adjacent transpositions of operation names, bounded nested calls,
+simple binding initializer recovery and some same-line statement boundaries.
+I3 retains bounded interpreter probes when ranking completed candidates.
+The pass caps source length at 4 KiB at I0 and 16 KiB otherwise, visits at most
+32 declared signatures of up to eight parameters, and limits rewrites to 32
+and argument nesting to four call layers. Individual call regions are limited
+to 48 tokens and 512 bytes.
+
+Candidate source goes through strict parsing, semantic lowering and IR
+verification before competing with existing statistical and structural
+candidates. The intent score starts at 112, adds up to twelve points for
+recognized operations, and subtracts up to twenty for recorded repairs.
+This is an explicit heuristic. Explanations report the source spans for
+the operation and its arguments and distinguish unsupported boundaries,
+budget exhaustion, syntax and semantic rejection, and verifier rejection.
+Generated positions in rebuilt source are not reported as original IR spans.
+
+The pass resolves a bounded set of whole-file edits. It does not yet rank
+multiple ambiguous segmentations, infer imperative prose generally, or
+recover independent intent edits across arbitrary unsupported regions. It
+conservatively protects visible binding names and avoids interpreting an
+unresolved ordinary parenthesized argument as text merely because the
+operation accepts strings.
+
 ## 7. Semantic repair and inference
 
 After interpretation selection, `repair_program` runs over the merged AST. At level 0 it stops immediately. At level 1 and above it:

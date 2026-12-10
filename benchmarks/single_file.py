@@ -60,6 +60,28 @@ fixtures["bound_array_edit"] = fixtures["bound_array"].replace(br"10\n20\n30\n40
 fixtures["omission_edit"] = fixtures["bound_array"].replace(b"log(total)", b"log(12345)")
 composition_cases = ("partial_function", "independent_call", "dependent_call", "bound_array", "bound_array_edit", "omission_edit")
 
+intent_cases = {
+    "intent_word": (b"print hello", "hello\n"),
+    "intent_words": (b"print hello world", "hello world\n"),
+    "intent_question": (b"print how are you doing?", "how are you doing?\n"),
+    "intent_parentheses": (b"print(hello world)", "hello world\n"),
+    "intent_quoted": (b'print "hello world"', "hello world\n"),
+    "intent_number": (b"print 42", "42\n"),
+    "intent_arithmetic": (b"print 5 + 5", "10\n"),
+    "intent_typo": (b"pritn hello", "hello\n"),
+    "intent_spacing": ("print café\tdu  matin!".encode(), "café\tdu  matin!\n"),
+    "intent_sequence": (b"print first message\nprint second message", "first message\nsecond message\n"),
+    "intent_binding": (b"let x = 72\nprint x", "72\n"),
+    "intent_text_binding": (b"let greeting = good morning\nprint greeting", "good morning\n"),
+    "intent_named_call": (b'fn greet(name: str) { print("Hi " + name) }\ngreet Mira', "Hi Mira\n"),
+    "intent_nested": (b"fn square(x: int) -> int { return x * x }\nprint square 8", "64\n"),
+    "intent_prose": (b"The word print appears in this sentence.", None),
+    "intent_unknown_arithmetic": (b"print unknown + 2", None),
+    "intent_binary": (b"\xff\x00print hello\x00\xfe", None),
+}
+for name, (data, expected) in intent_cases.items():
+    fixtures[name] = data
+
 
 def normalize(ir):
     ir = re.sub(r"(?m)^\s*//.*\n", "", ir)
@@ -101,14 +123,21 @@ def measure(binary, level, name, data):
         "run_exit": output.returncode,
         "output": output.stdout.decode() if name in ("canonical", "damaged", "alternative", "indentation", "raw_literal", "multiline", *composition_cases) else None,
     }
-    if level == 2 and name in ("canonical", "damaged", "readme", "numeric", "records", "mixed",
+    if name in intent_cases:
+        _, expected = intent_cases[name]
+        measured["intent_selected"] = "operation and argument recovery" in stats.get("summary", "")
+        measured["expected_output"] = expected
+        measured["output"] = output.stdout.decode()
+        measured["intent_assertion"] = (measured["output"] == expected) if expected is not None else not measured["intent_selected"]
+
+    if name in intent_cases or level == 2 and name in ("canonical", "damaged", "readme", "numeric", "records", "mixed",
                                "benchmark_script", "original_script", "indentation", "external", "raw_literal", "multiline", "random", *composition_cases):
         source = run(binary, level, data, "--emit-source").stdout
         round_trip = run(binary, level, source, "--run", check=False)
         measured["round_trip_output_equal"] = (output.returncode, output.stdout) == (round_trip.returncode, round_trip.stdout)
         measured["source"] = source.decode()
         measured["explanation"] = explain
-        if name in ("benchmark_script", "original_script", "indentation", "external", *composition_cases):
+        if name in ("benchmark_script", "original_script", "indentation", "external", *composition_cases, *intent_cases):
             measured["ir"] = result.stdout.decode()
             recovery = run(binary, level, data, "--emit-recovered", check=False)
             if recovery.returncode == 0:

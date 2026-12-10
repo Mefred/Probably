@@ -131,7 +131,9 @@ fn compile_single(
             .count();
     }
     if single_inference
-        && (prepared.kind.is_structural() || prepared.interpretation.recovery.is_some())
+        && (prepared.kind.is_structural()
+            || prepared.interpretation.recovery.is_some()
+            || !prepared.interpretation.provenance.is_empty())
     {
         for function in &mut lower.module.functions {
             if let Some(origin) = &mut function.provenance {
@@ -321,8 +323,40 @@ fn prepare_unit(
     budget: &mut Budget,
     single: bool,
 ) -> PreparedUnit {
-    let parsed = parse(bytes);
+    let (parsed, tokens) = if single {
+        probably_syntax::parser::parse_with_tokens(bytes)
+    } else {
+        (parse(bytes), Vec::new())
+    };
+    let mut intent_rejection = None;
     if single && (parsed.limited || parsed.unknown_bytes > 0 || !parsed.repairs.is_empty()) {
+        match crate::intent::recover(bytes, &parsed.program, &tokens, options, budget) {
+            Some(crate::intent::Attempt::Accepted(candidate, mut repairs)) => {
+                let legacy = analyze::candidates_limited(bytes, options.max_structural_bytes);
+                let (selected, probes) = rank_single(legacy, vec![*candidate], options, budget);
+                let mut result = parse(selected.source.as_bytes());
+                if selected.kind != InterpretationKind::Repaired {
+                    repairs.clear();
+                }
+                repairs.append(&mut result.repairs);
+                for item in &mut result.program.items {
+                    set_item_file(item, name);
+                }
+                return PreparedUnit {
+                    name: name.to_owned(),
+                    bytes: bytes.len(),
+                    program: result.program,
+                    kind: selected.kind,
+                    interpretation: selected.interpretation,
+                    repairs,
+                    warnings: result.warnings,
+                    probes,
+                };
+            }
+            Some(crate::intent::Attempt::Rejected(reason)) => intent_rejection = Some(reason),
+            None => {}
+        }
+        drop(tokens);
         if let Some(mut recovered) = crate::recovery::inspect(bytes, options, budget) {
             let needs_ranking = recovered.executable.is_none()
                 || recovered.structural.is_some()
@@ -363,6 +397,9 @@ fn prepare_unit(
                     recovered.report.unsupported_statements, recovered.report.unresolved_calls,
                     recovered.report.withheld_functions, recovered.report.withheld_control,
                 ));
+            }
+            if let Some(reason) = intent_rejection {
+                selected.interpretation.evidence.push(reason);
             }
             selected.interpretation.recovery = Some(recovered.report);
             let mut selected_parse = parse(selected.source.as_bytes());
@@ -525,6 +562,10 @@ fn prepare_unit(
         };
     for item in &mut program.items {
         set_item_file(item, name);
+    }
+    let mut interpretation = interpretation;
+    if let Some(reason) = intent_rejection {
+        interpretation.evidence.push(reason);
     }
     repair_program(&mut program, options.inference_level, budget, &mut repairs);
     PreparedUnit {

@@ -1081,8 +1081,23 @@ fn verified_projection(
     options: &CompileOptions,
     budget: &mut Budget,
 ) -> Option<Candidate> {
+    check_projection(source, options, budget).ok()
+}
+
+pub(crate) enum ProjectionFailure {
+    Budget,
+    Syntax,
+    Semantic,
+    Verify,
+}
+
+pub(crate) fn check_projection(
+    source: String,
+    options: &CompileOptions,
+    budget: &mut Budget,
+) -> Result<Candidate, ProjectionFailure> {
     if !budget.charge(source.len() as u64) {
-        return None;
+        return Err(ProjectionFailure::Budget);
     }
     let mut parsed = parse(source.as_bytes());
     if parsed.limited
@@ -1092,7 +1107,7 @@ fn verified_projection(
             .iter()
             .any(|r| r.kind != probably_syntax::RepairKind::SynthesizeEntryPoint)
     {
-        return None;
+        return Err(ProjectionFailure::Syntax);
     }
     // The layout script entry contains recovered calls. It is an ordinary
     // caller in this candidate even when the parser had to supply its name.
@@ -1115,8 +1130,11 @@ fn verified_projection(
         None,
     );
     budget.charge(propagation.spent);
-    if !lowered.repairs.is_empty() || probably_ir::verify(&lowered.module).is_err() {
-        return None;
+    if !lowered.repairs.is_empty() {
+        return Err(ProjectionFailure::Semantic);
+    }
+    if probably_ir::verify(&lowered.module).is_err() {
+        return Err(ProjectionFailure::Verify);
     }
     let (source, signatures_pinned) =
         stable_projection_source(parsed.program, &lowered.module, budget);
@@ -1133,7 +1151,7 @@ fn verified_projection(
                 .into(),
         );
     }
-    Some(Candidate {
+    Ok(Candidate {
         source,
         kind,
         interpretation,

@@ -200,6 +200,11 @@ omitted effect. A numerical byte literal can also supply a recovered loop
 when its declaration and the loop identify the same input. Probably now has
 some evidence that the numbers were going somewhere.
 
+A known operation can also help the compiler recover its own arguments.
+`print how are you doing?` becomes a call with an inferred string.
+`print 5 + 5` keeps the addition. A declared parameter such as `name: str`
+can provide the same evidence for a user-defined operation.
+
 ## How this is somehow implemented
 
 ```text
