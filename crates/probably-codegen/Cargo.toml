@@ -1,0 +1,17 @@
+[package]
+name = "probably-codegen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cranelift native code generation for Probably IR"
+
+[dependencies]
+probably-ir.workspace = true
+cranelift-codegen.workspace = true
+cranelift-frontend.workspace = true
+cranelift-module.workspace = true
+cranelift-object.workspace = true
+target-lexicon.workspace = true
+
+[dev-dependencies]
+probably-compiler.workspace = true

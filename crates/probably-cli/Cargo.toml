@@ -1,0 +1,16 @@
+[package]
+name = "probably-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The probably compiler command line interface"
+
+[[bin]]
+name = "probably"
+path = "src/main.rs"
+
+[dependencies]
+probably-syntax.workspace = true
+probably-ir.workspace = true
+probably-compiler.workspace = true
+probably-codegen.workspace = true

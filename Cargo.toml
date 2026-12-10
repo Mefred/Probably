@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/probably-syntax",
+    "crates/probably-ir",
+    "crates/probably-compiler",
+    "crates/probably-codegen",
+    "crates/probably-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://example.invalid/probably"
+
+[workspace.dependencies]
+probably-syntax = { path = "crates/probably-syntax" }
+probably-ir = { path = "crates/probably-ir" }
+probably-compiler = { path = "crates/probably-compiler" }
+probably-codegen = { path = "crates/probably-codegen" }
+cranelift-codegen = "0.138.1"
+cranelift-frontend = "0.138.1"
+cranelift-module = "0.138.1"
+cranelift-object = "0.138.1"
+target-lexicon = "0.13.5"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

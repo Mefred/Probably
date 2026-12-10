@@ -1,0 +1,10 @@
+[package]
+name = "probably-compiler"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Inference, repair, structural analysis and compilation pipeline for Probably"
+
+[dependencies]
+probably-syntax.workspace = true
+probably-ir.workspace = true

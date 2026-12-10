@@ -1,0 +1,419 @@
+//! Universal-compilation integration tests.
+//!
+//! These tests treat the compiler as a total function from bytes to a verified,
+//! runnable module.  They intentionally include hostile, malformed and
+//! non-textual inputs.
+
+use probably_compiler::{
+    compile_bytes, compile_path, compile_sources, CompileOptions, CompileOutput, InterpretationKind,
+};
+use probably_ir::{print_module, run, verify, ExecLimits};
+use probably_syntax::SourceFile;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+fn compile(bytes: &[u8]) -> CompileOutput {
+    compile_bytes("test.pb", bytes, &CompileOptions::default())
+}
+
+fn compile_level(bytes: &[u8], level: u8) -> CompileOutput {
+    let options = CompileOptions {
+        inference_level: level,
+        ..CompileOptions::default()
+    };
+    compile_bytes("test.pb", bytes, &options)
+}
+
+fn assert_verified(output: &CompileOutput) {
+    if let Err(errors) = verify(&output.module) {
+        panic!(
+            "IR verification failed: {errors:?}\nreconstructed source:\n{}",
+            output.source
+        );
+    }
+}
+
+fn assert_runs(output: &CompileOutput, limits: &ExecLimits) -> String {
+    assert_verified(output);
+    let result = run(&output.module, limits);
+    assert!(
+        result.succeeded(),
+        "runtime failed: {:?}\nsource:\n{}",
+        result.error,
+        output.source
+    );
+    result.output
+}
+
+fn temp_dir(name: &str) -> PathBuf {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "probably-universal-{}-{name}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        // xorshift64*, deterministic across platforms.
+        let mut x = self.0;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.0 = x;
+        x.wrapping_mul(0x2545_f491_4f6c_dd1d)
+    }
+
+    fn bytes(&mut self, len: usize) -> Vec<u8> {
+        (0..len).map(|_| (self.next() >> 24) as u8).collect()
+    }
+}
+
+#[test]
+fn every_single_byte_is_total() {
+    for b in 0..=255u8 {
+        let out = compile(&[b]);
+        assert_verified(&out);
+        assert!(!out.module.functions.is_empty(), "byte {b}");
+        assert_runs(&out, &ExecLimits::tiny());
+    }
+}
+
+#[test]
+fn random_binary_sweep_is_total() {
+    let mut rng = Rng(0x1234_5678_9abc_def0);
+    let lengths = [
+        1usize, 2, 3, 7, 8, 15, 16, 31, 32, 63, 64, 127, 255, 511, 1024,
+    ];
+    for &len in &lengths {
+        for case in 0..3 {
+            let bytes = rng.bytes(len);
+            let out = compile(&bytes);
+            assert_verified(&out);
+            assert_runs(&out, &ExecLimits::tiny());
+            assert!(
+                !out.source.is_empty(),
+                "empty reconstruction for {len}-byte case {case}"
+            );
+        }
+    }
+}
+
+#[test]
+fn repeated_and_periodic_inputs_compile() {
+    let patterns: &[&[u8]] = &[
+        b"\x00",
+        b"\xff",
+        b"AB",
+        b"abc",
+        b"\x00\x01\x02\x03",
+        b"probably",
+        b"fn main() {}",
+    ];
+    for pattern in patterns {
+        let mut bytes = Vec::new();
+        while bytes.len() < 2048 {
+            bytes.extend_from_slice(pattern);
+        }
+        let out = compile(&bytes);
+        assert_verified(&out);
+        assert_runs(&out, &ExecLimits::tiny());
+    }
+}
+
+#[test]
+fn common_binary_containers_are_recognized() {
+    let fixtures: &[(&str, Vec<u8>, &str)] = &[
+        (
+            "png",
+            {
+                let mut b = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+                b.extend_from_slice(&[0, 0, 0, 3, 0, 0, 0, 4, 8, 2, 0, 0, 0]);
+                b
+            },
+            "png",
+        ),
+        ("gif", b"GIF89a\x03\x00\x04\x00\x00\x00\x00".to_vec(), "gif"),
+        (
+            "jpeg",
+            vec![0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, b'J', b'F'],
+            "jpeg",
+        ),
+        ("pdf", b"%PDF-1.7\n1 0 obj\n<<>>\nendobj\n".to_vec(), "pdf"),
+        ("zip", b"PK\x03\x04\x14\x00\x00\x00\x00\x00".to_vec(), "zip"),
+        (
+            "elf",
+            {
+                let mut b = b"\x7fELF\x02\x01\x01\x00".to_vec();
+                b.extend_from_slice(&[0u8; 64]);
+                b
+            },
+            "elf",
+        ),
+        (
+            "bmp",
+            {
+                let mut b = b"BM".to_vec();
+                b.extend_from_slice(&[0; 24]);
+                b
+            },
+            "bmp",
+        ),
+        (
+            "wav",
+            {
+                let mut b = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+                b.extend_from_slice(&[0; 16]);
+                b
+            },
+            "wav",
+        ),
+        ("mp3", b"ID3\x04\x00\x00\x00\x00\x00\x00".to_vec(), "mp3"),
+    ];
+    for (name, bytes, signature) in fixtures {
+        let out = compile(bytes);
+        assert_eq!(
+            out.interpretation.kind,
+            InterpretationKind::HeaderStructural,
+            "{name}: {:?}",
+            out.interpretation.summary
+        );
+        assert!(
+            out.interpretation
+                .evidence
+                .iter()
+                .any(|e| e.contains(signature)),
+            "{name} evidence: {:?}",
+            out.interpretation.evidence
+        );
+        assert_runs(&out, &ExecLimits::tiny());
+    }
+}
+
+#[test]
+fn invalid_utf8_in_source_is_preserved_byte_natively() {
+    let mut source = b"fn main() {\n    print(\"ok ".to_vec();
+    source.extend_from_slice(&[0xff, 0xfe, 0x80]);
+    source.extend_from_slice(b"\")\n}\n");
+    let out = compile(&source);
+    assert_verified(&out);
+    let output = assert_runs(&out, &ExecLimits::default());
+    assert!(output.contains("ok "), "{output:?}");
+}
+
+#[test]
+fn malformed_sources_are_repaired_into_runnable_programs() {
+    let cases: &[&[u8]] = &[
+        b"fn main {\n    print(1)\n",
+        b"fn main() {\n    let x = [1, 2, 3\n    print(x[1])\n",
+        b"fn main() {\n    let x 10\n    print(x)\n}\n",
+        b"fn main() {\n    print(missing_name)\n}\n",
+        b"fn f(a: int) { print(a) }\nfn main() { f(1, 2, 3) }\n",
+        b"fn f() -> int { }\nfn main() { print(f()) }\n",
+        b"fn main() {\n    let x: int = \"text\"\n    print(x)\n}\n",
+        b"fn main() {\n    if true { print(1) } else { print(2) }\n",
+        b"fnn main() {\n    pritn(\"typo\")\n}\n",
+        b"fn main() {\n    for i in 0..4 { prnt(i) }\n",
+        b"def main():\n    print(42)\n",
+        b"print(1)\nprint(2)\n",
+    ];
+    for (i, source) in cases.iter().enumerate() {
+        let out = compile(source);
+        assert_verified(&out);
+        assert_runs(&out, &ExecLimits::default());
+        assert!(
+            !out.source.is_empty(),
+            "case {i} produced empty reconstruction"
+        );
+    }
+}
+
+#[test]
+fn prose_with_accidental_keywords_prefers_text_interpretation() {
+    let source =
+        b"The quick brown fox jumps over the lazy dog.\nProbably this is prose, not source code.\n";
+    let out = compile(source);
+    assert_eq!(
+        out.interpretation.kind,
+        InterpretationKind::TextStructural,
+        "summary: {}",
+        out.interpretation.summary
+    );
+    assert_runs(&out, &ExecLimits::default());
+}
+
+#[test]
+fn contradictory_and_duplicate_declarations_still_compile() {
+    let cases: &[&[u8]] = &[
+        b"fn f() -> int { return 1 }\nfn f() -> str { return \"x\" }\nfn main() { print(f()) }\n",
+        b"fn main() { print(1) }\nfn main() { print(2) }\n",
+        b"struct Point { x: int }\nfn main() { print(\"structs parsed\") }\n",
+        b"impl Point { fn x(self) -> int { return 1 } }\nfn main() { print(2) }\n",
+    ];
+    for source in cases {
+        let out = compile(source);
+        assert_verified(&out);
+        assert_runs(&out, &ExecLimits::default());
+    }
+}
+
+#[test]
+fn canonical_programs_are_stable_across_inference_levels() {
+    let source = br#"fn add(a: int, b: int) -> int {
+    return a + b
+}
+
+fn main() {
+    let values = [1, 2, 3, 4]
+    let mut total = 0
+    for i in 0..len(values) {
+        total += values[i]
+    }
+    let message = "total: " + str(total + add(1, 1))
+    print(message)
+}
+"#;
+    let mut outputs = Vec::new();
+    for level in 0..=3 {
+        let out = compile_level(source, level);
+        assert_eq!(out.interpretation.kind, InterpretationKind::Canonical);
+        outputs.push(assert_runs(&out, &ExecLimits::default()));
+    }
+    for output in &outputs[1..] {
+        assert_eq!(
+            output, &outputs[0],
+            "inference level changed canonical semantics"
+        );
+    }
+}
+
+#[test]
+fn compilation_is_deterministic() {
+    let source = b"fn main() {\n    let mut n = 0\n    for i in 0..8 { n += i }\n    print(n)\n}\n";
+    let first = compile(source);
+    let first_ir = print_module(&first.module);
+    for _ in 0..5 {
+        let next = compile(source);
+        assert_eq!(next.source, first.source);
+        assert_eq!(print_module(&next.module), first_ir);
+        assert_eq!(next.interpretation.summary, first.interpretation.summary);
+    }
+
+    let mut rng = Rng(99);
+    let binary = rng.bytes(300);
+    let first = compile(&binary);
+    let first_ir = print_module(&first.module);
+    let next = compile(&binary);
+    assert_eq!(print_module(&next.module), first_ir);
+}
+
+#[test]
+fn directory_compilation_resolves_files_and_is_deterministic() {
+    let dir = temp_dir("directory");
+    std::fs::create_dir_all(dir.join("nested")).unwrap();
+    std::fs::write(
+        dir.join("a.pb"),
+        b"fn helper() {\n    print(\"helper\")\n}\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("nested/b.pb"), b"fn main() {\n    helper()\n}\n").unwrap();
+    std::fs::write(dir.join("notes.txt"), b"some notes\nwith words\n").unwrap();
+    std::fs::write(dir.join("image.png"), b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").unwrap();
+
+    let first = compile_path(&dir, &CompileOptions::default()).unwrap();
+    let second = compile_path(&dir, &CompileOptions::default()).unwrap();
+    assert_eq!(first.source, second.source);
+    assert_eq!(print_module(&first.module), print_module(&second.module));
+    assert_eq!(first.interpretation.kind, InterpretationKind::Directory);
+    let names: Vec<_> = first.units.iter().map(|u| u.name.as_str()).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_eq!(names, sorted, "units are not in deterministic order");
+    for unit in &first.units {
+        assert!(unit.functions >= 1, "unit {} had no functions", unit.name);
+    }
+    let output = assert_runs(&first, &ExecLimits::default());
+    assert!(output.contains("helper"), "{output:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn directory_discovery_ignores_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = temp_dir("symlinks");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/main.pb"), b"fn main() { print(1) }\n").unwrap();
+    symlink(&dir, dir.join("sub/loop")).unwrap();
+    symlink(dir.join("sub/main.pb"), dir.join("alias.pb")).unwrap();
+
+    let out = compile_path(&dir, &CompileOptions::default()).unwrap();
+    assert_runs(&out, &ExecLimits::default());
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.message.contains("symbolic link")),
+        "expected symlink warnings, got {:?}",
+        out.warnings
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn empty_directory_is_an_environmental_error() {
+    let dir = temp_dir("empty-dir");
+    let result = compile_path(&dir, &CompileOptions::default());
+    assert!(result.is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn compile_sources_accepts_duplicate_file_names() {
+    let files = vec![
+        SourceFile::from_bytes("one/a.pb", b"fn helper() { print(\"one\") }\n".to_vec()),
+        SourceFile::from_bytes("two/a.pb", b"fn helper() { print(\"two\") }\n".to_vec()),
+        SourceFile::from_bytes("main.pb", b"fn main() { helper() }\n".to_vec()),
+    ];
+    let out = compile_sources(files, &CompileOptions::default()).unwrap();
+    assert_runs(&out, &ExecLimits::default());
+}
+
+#[test]
+fn source_paths_are_never_executed() {
+    // A shell script and an ELF header are just bytes: the compiler must treat
+    // them as source/structural data, never run them.
+    let dir = temp_dir("no-exec");
+    let script = dir.join("script.sh");
+    let marker = dir.join("marker");
+    let text = format!("#!/bin/sh\ntouch {}\n", marker.display());
+    std::fs::write(&script, text.as_bytes()).unwrap();
+    let out = compile_path(&script, &CompileOptions::default()).unwrap();
+    assert_verified(&out);
+    // The script may parse into arithmetic with a division by zero; either way
+    // it is only ever analysed, and execution is bounded by the interpreter.
+    let _ = run(&out.module, &ExecLimits::tiny());
+    assert!(!Path::new(&marker).exists(), "input was executed");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn runaway_recursion_is_bounded_at_runtime() {
+    let out = compile(b"fn main() {\n    main()\n}\n");
+    assert_verified(&out);
+    let result = run(&out.module, &ExecLimits::default());
+    assert!(!result.succeeded());
+    assert_eq!(
+        result.error,
+        Some(probably_ir::RuntimeError::CallDepthLimit)
+    );
+}
